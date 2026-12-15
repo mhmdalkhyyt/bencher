@@ -17,13 +17,6 @@ When a case has a valid `HiddenTestSpec`, the replay runner SHALL, after OpenCod
 - **WHEN** a case has no `HiddenTestSpec` or only invalid ones
 - **THEN** `ReplayRunRecord.hidden_tests` is null and replay continues unchanged
 
-### Requirement: Acceptance Commands During Replay
-The replay runner SHALL run every active acceptance command of the case in the worktree after the hidden tests, each with `--check-timeout`, and record the results in `ReplayRunRecord.acceptance`.
-
-#### Scenario: Acceptance command fails
-- **WHEN** an active acceptance command exits non-zero
-- **THEN** its result is recorded with that exit code and the attempt is evaluated as `failed` with grade `strong`
-
 ### Requirement: Diff Similarity Metric
 Before removing the worktree, the replay runner SHALL record `files_jaccard` and `lines_jaccard` between the model's changes and `base_commit..accepted_commit`, excluding hidden test files, in `ReplayRunRecord.similarity`, and SHALL record null when the case has no `accepted_commit`.
 

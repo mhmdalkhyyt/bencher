@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Evidence Grade on Every Verdict
-The evaluator SHALL return an `evidence_grade` of `strong`, `medium`, `weak` or `none` with every verdict: `strong` when a valid hidden-test spec or an active acceptance command ran for the attempt, `medium` when no strong check ran but at least one post-edit or reference check ran with an exit code, `weak` when only git signals (commits, merges, PR state, survival) were available, and `none` otherwise.
+The evaluator SHALL return an `evidence_grade` of `strong`, `medium`, `weak` or `none` with every verdict: `strong` when a valid hidden-test spec ran for the attempt, `medium` when no strong check ran but at least one post-edit or reference check ran with an exit code, `weak` when only git signals (commits, merges, PR state, survival) were available, and `none` otherwise.
 
 #### Scenario: Hidden tests pass on a replay
 - **WHEN** a replay attempt finished idle, its hidden tests exited `0`, and all reference checks exited `0`
@@ -18,7 +18,7 @@ The evaluator SHALL return an `evidence_grade` of `strong`, `medium`, `weak` or 
 - **THEN** the evaluator returns verdict `failed` with grade `strong`
 
 #### Scenario: Only reference checks available
-- **WHEN** a replay attempt has no valid hidden-test spec and no acceptance command, and its reference checks all exited `0`
+- **WHEN** a replay attempt has no valid hidden-test spec and its reference checks all exited `0`
 - **THEN** the evaluator returns verdict `completed` with grade `medium`
 
 #### Scenario: Live task with commits only

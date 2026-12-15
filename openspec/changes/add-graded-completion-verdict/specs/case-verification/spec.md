@@ -40,13 +40,25 @@ The dataset exporter SHALL set `accepted_commit` on a `BenchmarkCase` to the las
 - **WHEN** mining finishes or fails for any case
 - **THEN** the source repository's HEAD, branches and working tree status are unchanged and its scratch worktree is removed
 
-### Requirement: Opt-in Acceptance Commands
-`bencher case add-check <case_id> "<command>"` SHALL append an `AcceptanceCheckRecord` to `acceptance_checks.jsonl`, and `bencher case remove-check` SHALL append a record with `retired: true`. The active acceptance commands for a case SHALL be those whose latest record is not retired.
+### Requirement: Check Case Prerequisites
+`bencher case check` SHALL report for each benchmark case whether it is `committed` (has an `accepted_commit`), `has_tests` (the accepted diff contains a file matching the test globs) and `pushed` (`accepted_commit` is on a remote-tracking branch), SHALL print a warning naming every missing prerequisite, and SHALL NOT modify any file or repository.
 
-#### Scenario: Add and retire a check
-- **WHEN** the user adds command X to a case and later removes it
-- **THEN** both records exist in `acceptance_checks.jsonl` and the case has no active acceptance commands
+#### Scenario: Ready case
+- **WHEN** a case has an accepted commit that adds `tests/test_export.py` and is contained in `origin/main`
+- **THEN** the case is reported as `ready` with no warning
 
-#### Scenario: Unknown case
-- **WHEN** `add-check` names a `case_id` that is not in the benchmark cases file
-- **THEN** the command exits non-zero and appends nothing
+#### Scenario: Committed but not pushed and no tests
+- **WHEN** a case's accepted commit exists only locally and changes no test file
+- **THEN** the case is reported with `missing: has_tests, pushed`
+
+#### Scenario: Uncommitted work
+- **WHEN** a case has no `accepted_commit`
+- **THEN** the case is reported with `missing: committed` and the other prerequisites are not evaluated
+
+#### Scenario: Strict mode
+- **WHEN** `bencher case check --strict` runs and at least one case is not ready
+- **THEN** the command exits non-zero, and without `--strict` it exits `0`
+
+#### Scenario: Mining warns first
+- **WHEN** `bencher dataset mine-tests` skips a case that is not ready
+- **THEN** it prints the same missing-prerequisite warning for that case
