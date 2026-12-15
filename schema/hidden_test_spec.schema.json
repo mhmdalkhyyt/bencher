@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bencher.local/schema/hidden_test_spec.schema.json",
+  "title": "BencherHiddenTestSpec",
+  "description": "Append-only record of test files mined from a benchmark case's accepted solution and validated fail-before / pass-after.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "spec_id",
+    "case_id",
+    "repo_name",
+    "base_commit",
+    "accepted_commit",
+    "test_files",
+    "test_command",
+    "setup_command",
+    "runs",
+    "fail_before_exit_code",
+    "pass_after_exit_codes",
+    "valid",
+    "invalid_reason",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "spec_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "case_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "repo_name": {
+      "type": "string"
+    },
+    "base_commit": {
+      "type": "string",
+      "minLength": 1
+    },
+    "accepted_commit": {
+      "type": "string",
+      "minLength": 1
+    },
+    "test_files": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "blob_sha"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "blob_sha": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "test_command": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Command template; {files} is replaced by the quoted hidden test paths."
+    },
+    "setup_command": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "runs": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "fail_before_exit_code": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "pass_after_exit_codes": {
+      "type": "array",
+      "items": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      }
+    },
+    "valid": {
+      "type": "boolean"
+    },
+    "invalid_reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "passes_before_change",
+        "fails_after_change",
+        "flaky",
+        "setup_failed",
+        "timeout",
+        "missing_test_file",
+        null
+      ]
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

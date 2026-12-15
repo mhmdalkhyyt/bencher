@@ -9,12 +9,13 @@ from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from bencher.models import EnrichmentRecord, TaskRecord
+from bencher.models import EnrichmentRecord, HiddenTestSpec, TaskRecord
 
 T = TypeVar("T", bound=BaseModel)
 
 TASKS_FILENAME = "tasks.jsonl"
 ENRICHMENTS_FILENAME = "enrichments.jsonl"
+HIDDEN_TESTS_FILENAME = "hidden_tests.jsonl"
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,10 @@ def tasks_path(data_dir: Path | None = None) -> Path:
 
 def enrichments_path(data_dir: Path | None = None) -> Path:
     return (data_dir or default_data_dir()) / ENRICHMENTS_FILENAME
+
+
+def hidden_tests_path(data_dir: Path | None = None) -> Path:
+    return (data_dir or default_data_dir()) / HIDDEN_TESTS_FILENAME
 
 
 def append_record(path: Path, record: BaseModel) -> None:
@@ -88,3 +93,15 @@ def load_enrichments(
     data_dir: Path | None = None,
 ) -> tuple[list[EnrichmentRecord], list[ParseError]]:
     return load_jsonl(enrichments_path(data_dir), EnrichmentRecord)
+
+
+def append_hidden_test_spec(record: HiddenTestSpec, data_dir: Path | None = None) -> Path:
+    target = hidden_tests_path(data_dir)
+    append_record(target, record)
+    return target
+
+
+def load_hidden_test_specs(
+    data_dir: Path | None = None,
+) -> tuple[list[HiddenTestSpec], list[ParseError]]:
+    return load_jsonl(hidden_tests_path(data_dir), HiddenTestSpec)

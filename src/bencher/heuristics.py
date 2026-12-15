@@ -5,9 +5,21 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from bencher.models import CheckRecord, EnrichmentRecord, TaskRecord, Verdict
+from bencher.models import CheckRecord, EnrichmentRecord, EvidenceGrade, TaskRecord, Verdict
 
-HEURISTIC_VERSION = "1.0"
+HEURISTIC_VERSION = "2.0"
+
+
+@dataclass(frozen=True)
+class HiddenTestOutcome:
+    """Result of running a valid hidden-test spec against an attempt (from the replay runner)."""
+
+    exit_code: int | None
+    timed_out: bool = False
+
+    @property
+    def passed(self) -> bool:
+        return not self.timed_out and self.exit_code == 0
 
 
 @dataclass(frozen=True)
@@ -15,6 +27,7 @@ class EvaluationResult:
     task_id: str
     verdict: Verdict
     reasons: tuple[str, ...]
+    evidence_grade: EvidenceGrade = "none"
     heuristic_version: str = HEURISTIC_VERSION
 
     @property
@@ -49,21 +62,36 @@ def _latest_post_edit_checks(checks: Sequence[CheckRecord]) -> dict[str, CheckRe
 def evaluate_task(
     task: TaskRecord,
     enrichment: EnrichmentRecord | None = None,
+    *,
+    hidden_tests: HiddenTestOutcome | None = None,
 ) -> EvaluationResult:
-    """Evaluate a task record using only observable automated signals."""
+    """Evaluate a task using only observable automated signals.
+
+    Returns a verdict plus the strength of the evidence behind it:
+    strong (hidden tests ran), medium (post-edit checks ran), weak (git signals only),
+    none (nothing beyond session status and diff size).
+    """
     reasons: list[str] = []
+
+    def result(verdict: Verdict, grade: EvidenceGrade) -> EvaluationResult:
+        return EvaluationResult(
+            task_id=task.task_id,
+            verdict=verdict,
+            reasons=tuple(reasons),
+            evidence_grade=grade,
+        )
 
     if task.session_status != "idle":
         reasons.append(f"session_status:{task.session_status}")
-        return EvaluationResult(task_id=task.task_id, verdict="failed", reasons=tuple(reasons))
+        return result("failed", "none")
 
     if enrichment and enrichment.pr:
         if enrichment.pr.state == "closed":
             reasons.append("pr_closed_unmerged")
-            return EvaluationResult(task_id=task.task_id, verdict="failed", reasons=tuple(reasons))
+            return result("failed", "weak")
         if enrichment.pr.ci_conclusion == "failure":
             reasons.append("pr_ci_failed")
-            return EvaluationResult(task_id=task.task_id, verdict="failed", reasons=tuple(reasons))
+            return result("failed", "weak")
 
     post_session_commits = (
         len(enrichment.git_post_session.commits_after_session) if enrichment else 0
@@ -76,7 +104,11 @@ def evaluate_task(
     )
     if not has_code_changes:
         reasons.append("no_code_changes")
-        return EvaluationResult(task_id=task.task_id, verdict="no_op", reasons=tuple(reasons))
+        return result("no_op", "none")
+
+    if hidden_tests is not None and not hidden_tests.passed:
+        reasons.append("hidden_tests_timeout" if hidden_tests.timed_out else "hidden_tests_failed")
+        return result("failed", "strong")
 
     post_edit_checks = _latest_post_edit_checks(task.checks)
     failing_checks = [
@@ -89,10 +121,19 @@ def evaluate_task(
         for kind, check in sorted(post_edit_checks.items())
         if check.exit_code == 0
     ]
+    check_grade: EvidenceGrade = "strong" if hidden_tests is not None else "medium"
 
     if failing_checks:
         reasons.extend(f"check_failed:{kind}" for kind in failing_checks)
-        return EvaluationResult(task_id=task.task_id, verdict="failed", reasons=tuple(reasons))
+        return result("failed", check_grade)
+
+    survival = enrichment.survival if enrichment else None
+    reverted = bool(survival and survival.reverted)
+
+    if hidden_tests is not None:
+        reasons.append("hidden_tests_passed")
+        reasons.extend(f"check_passed:{kind}" for kind in passing_checks)
+        return result("completed", "strong")
 
     pr_merged = bool(
         enrichment
@@ -110,22 +151,24 @@ def evaluate_task(
             reasons.append("pr_merged")
         elif branch_merged:
             reasons.append("branch_merged")
-        return EvaluationResult(task_id=task.task_id, verdict="completed", reasons=tuple(reasons))
+        if reverted:
+            reasons.append("reverted")
+        return result("completed", "medium")
+
+    if reverted:
+        reasons.append("reverted")
+        return result("failed", "weak")
 
     if pr_merged or branch_merged:
         if pr_merged:
             reasons.append("pr_merged")
         if branch_merged:
             reasons.append("branch_merged")
-        return EvaluationResult(task_id=task.task_id, verdict="completed", reasons=tuple(reasons))
+        return result("completed", "weak")
 
     if task.git_end.commits_created or post_session_commits > 0:
         reasons.append("commits_created_without_post_edit_check")
-        return EvaluationResult(
-            task_id=task.task_id,
-            verdict="likely_completed",
-            reasons=tuple(reasons),
-        )
+        return result("likely_completed", "weak")
 
     reasons.append("uncommitted_changes_without_passing_check")
-    return EvaluationResult(task_id=task.task_id, verdict="partial", reasons=tuple(reasons))
+    return result("partial", "none")

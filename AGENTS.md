@@ -24,7 +24,7 @@ bencher/
 ├── .agents/skills/             # Project-scoped OpenSpec workflow skills (OpenCode & Antigravity)
 ├── schema/                     # Shared JSON Schema contracts (source of truth)
 ├── plugin/                     # OpenCode v2 CLI plugin (TypeScript, @opencode/plugin)
-├── src/bencher/                # Python package: models, JSONL I/O, heuristics, ranking, dataset, enricher, CLI
+├── src/bencher/                # Python package: models, JSONL I/O, heuristics, ranking, dataset, enricher, verification, CLI
 ├── tests/                      # Python + cross-language schema parity test suite (pytest)
 └── data/                       # Local append-only .jsonl output (gitignored by default)
 ```
@@ -47,6 +47,8 @@ This repository uses **OpenSpec** (`@fission-ai/openspec`, schema: `spec-driven`
 2. **Automated heuristics only**
    - Task completion verdicts are computed solely from observable, automated signals (session error/idle state, git diffs and commits, detected test/build command exit codes, and optional PR/CI status).
    - Always store the **raw observable signals** alongside any computed verdict so heuristic rules can be refined and re-run retroactively over historical records.
+   - Every verdict carries an `evidence_grade` (`strong` hidden tests from the accepted commit, `medium` post-edit checks, `weak` git signals only, `none`). Never let a weaker signal override a stronger one.
+   - Commands that need a checkout (hidden-test mining, replays) run in a temporary detached git worktree, never in the user's source repository.
 3. **Reproducible benchmark inputs & efficiency metrics**
    - Always capture the verbatim user `prompt` (plus deterministic `case_id` / `prompt_sha256`), `repo_name`/`repo_remote_url`, and exact `base_commit` SHA (with `base_dirty` flag) at task start so tasks can be replayed later on new local LLMs.
    - Always record model identity (`model_id`, `provider_id`), execution timing (`duration_ms`, `tool_duration_ms`, token throughput when available), and code-change footprint (`diff_files_count`, `diff_insertions`, `diff_deletions`, `diff_total_lines`, `changed_files`) so models can be ranked by completion, minimal code changes, and speed.

@@ -52,9 +52,31 @@ uv run bencher leaderboard --shared-only
 # Export clean, deduplicated (prompt + base_commit) benchmark cases for local LLM replay
 uv run bencher dataset export --out data/benchmark_cases.jsonl
 
-# Append post-session git enrichment (later commits & branch merges)
-uv run bencher enrich
+# Append post-session git enrichment (later commits, branch merges, and for live tasks
+# at least 7 days old: how many committed lines survive on the default branch, and reverts)
+uv run bencher enrich --survival-days 7
+
+# Warn about cases that can't be strongly graded: not committed, no tests, or not pushed
+uv run bencher case check --cases data/benchmark_cases.jsonl
+
+# Mine hidden tests from each case's accepted commit: they must fail at base_commit and
+# pass at the accepted commit on every run. Results go to hidden_tests.jsonl.
+uv run bencher dataset mine-tests --cases data/benchmark_cases.jsonl \
+  --test-cmd "myrepo=uv run pytest {files}" --setup "myrepo=uv sync" --runs 3
 ```
+
+### Evidence grades
+
+Every verdict comes with an `evidence_grade` (shown by `bencher stats`):
+
+| Grade | Evidence |
+|---|---|
+| `strong` | Hidden tests from your accepted commit ran against the attempt (replays) |
+| `medium` | Test/lint/build checks ran after the last edit |
+| `weak` | Only git signals: commits, merges, PR state, survival, reverts |
+| `none` | Nothing beyond session status and diff size |
+
+`case check` and `mine-tests` only read your repository; tests run in a temporary git worktree that is removed afterwards.
 
 ## Spec-Driven Development with OpenSpec
 
