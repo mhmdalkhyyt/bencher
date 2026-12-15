@@ -1,17 +1,88 @@
 # bencher
 
-An automated service that records how often coding tasks actually complete a project.
+An automated benchmarking dataset collector and model evaluator for **OpenCode v2 CLI**.
 
 ## Goal
 
-The main focus is **data gathering**: every coding task (for example a Claude Code session, a PR, or a manual task) gets logged with what was asked, what happened, and whether the project goal was reached. Presentation comes later.
+Turn your real `opencode` CLI coding sessions into a **reproducible benchmark dataset** (capturing the verbatim **user prompt**, exact **`base_commit` SHA**, repo state, execution time, code-change footprint, token/tool metrics, and automated completion checks) so you can replay your own tasks against new local LLMs and fetch the **best model** (highest completion rate with minimal code changes and lowest execution time).
 
-## Planned shape
+## Architecture
 
-- **Collector**: hooks or scripts that capture each task automatically and append a record.
-- **Storage**: append-only JSON Lines (`.jsonl`), one record per task. JSONL is easy to append to safely, streams well as the file grows, and loads directly into pandas or an HTML table. If the data outgrows flat files, the same records can move into SQLite.
-- **Views** (later): an HTML table for quick browsing and a Jupyter notebook for analysis.
+- **`openspec/`**: Living capability specs (`openspec/specs/`), active change proposals (`openspec/changes/`), and workflow rules (`openspec/config.yaml`) using [OpenSpec](https://github.com/Fission-AI/OpenSpec) (`@fission-ai/openspec`, configured for OpenCode & Antigravity).
+- **`schema/`**: Canonical JSON Schema contracts (`task_record.schema.json`, `enrichment.schema.json`).
+- **`plugin/`**: OpenCode v2 CLI plugin (TypeScript) that hooks `chat.message`, `message.updated`, `tool.execute.before/after`, `session.idle`, `session.error`, and CLI exit to fail-open append immutable records to `tasks.jsonl`.
+- **`src/bencher/`**: Python package (`uv` + Pydantic) providing JSONL validation, deterministic automated completion heuristics, post-hoc git enrichment, benchmark dataset export, and model ranking (`bencher best` / `bencher leaderboard`).
+- **Views (later)**: HTML table and Jupyter notebook analysis over the same `.jsonl` files.
 
-## Status
+## Connecting the OpenCode v2 CLI Plugin
 
-Repository scaffold only. The collector and the record schema are not built yet.
+Add the plugin path to your global `~/.config/opencode/opencode.json` (or a project's `opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "h:/Projects/bencher/plugin/src/index.ts",
+      "options": {
+        "dataDir": "~/.bencher/data"
+      }
+    }
+  ]
+}
+```
+
+You can also set `BENCHER_DATA_DIR` (defaults to `~/.bencher/data`) and `BENCHER_RUN_KIND=benchmark_replay` when replaying exported benchmark cases with `opencode run`.
+
+## Python CLI
+
+```bash
+uv sync --extra dev
+
+# Validate append-only JSONL records
+uv run bencher validate
+
+# Show task & verdict summary
+uv run bencher stats
+
+# Fetch the single best model (completion + minimal code diff + fastest time)
+uv run bencher best
+uv run bencher leaderboard --shared-only
+
+# Export clean, deduplicated (prompt + base_commit) benchmark cases for local LLM replay
+uv run bencher dataset export --out data/benchmark_cases.jsonl
+
+# Append post-session git enrichment (later commits & branch merges)
+uv run bencher enrich
+```
+
+## Spec-Driven Development with OpenSpec
+
+This project is initialized with `@fission-ai/openspec` (`--tools opencode,antigravity --scope project`):
+
+```bash
+# Install OpenSpec CLI globally (optional, or invoke with npx @fission-ai/openspec)
+npm install -g @fission-ai/openspec
+
+# Validate living specs and active changes
+openspec validate --specs
+openspec list
+```
+
+Inside OpenCode or Antigravity, build new features using the OpenSpec loop:
+1. `/openspec-explore` — think through trade-offs and inspect existing code (no edits).
+2. `/openspec-propose "<feature idea>"` — generate `proposal.md`, delta `specs/`, `design.md`, and `tasks.md` under `openspec/changes/<name>/`.
+3. Review and edit the spec/design until you agree on behavior *before* writing code.
+4. `/openspec-apply-change` — implement `tasks.md` step-by-step against the agreed spec.
+5. `/openspec-archive-change` — merge delta specs into `openspec/specs/` and archive the completed change.
+
+## Testing
+
+```bash
+# Python + cross-language JSON Schema parity tests
+uv run pytest -v
+uv run ruff check src tests
+
+# TypeScript OpenCode v2 plugin tests
+node --experimental-strip-types --test plugin/tests/tracker.test.ts
+```

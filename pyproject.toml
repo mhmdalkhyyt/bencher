@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bencher"
+version = "0.1.0"
+description = "Automated coding-task benchmarking dataset collector and model evaluator for OpenCode v2."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.8,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "jsonschema>=4.23",
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+analysis = [
+    "pandas>=2.2",
+    "jupyter>=1.0",
+]
+
+[project.scripts]
+bencher = "bencher.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bencher"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

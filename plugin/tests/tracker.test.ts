@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+
+import {
+  BencherPlugin,
+  SessionTaskTracker,
+  classifyCommand,
+  computeCaseId,
+  computePromptSha256,
+  probeGitEnd,
+  probeGitStart,
+} from "../src/index.ts";
+import type { OpenCodeEvent, TaskRecord } from "../src/types.ts";
+
+function initTempGitRepo(): { repoDir: string; baseCommit: string } {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "bencher-git-test-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
+
+  git("init", "-b", "main");
+  git("config", "user.email", "test@example.com");
+  git("config", "user.name", "Test User");
+  fs.writeFileSync(path.join(repoDir, "app.py"), "def add(a, b):\n    return a + b\n", "utf8");
+  git("add", ".");
+  git("commit", "-m", "initial commit");
+  const baseCommit = git("rev-parse", "HEAD");
+  return { repoDir, baseCommit };
+}
+
+describe("test_detector", () => {
+  it("classifies test, lint, typecheck, and build commands", () => {
+    assert.equal(classifyCommand("uv run pytest -q"), "test");
+    assert.equal(classifyCommand("npm test"), "test");
+    assert.equal(classifyCommand("tsc --noEmit"), "typecheck");
+    assert.equal(classifyCommand("ruff check src/"), "lint");
+    assert.equal(classifyCommand("cargo build --release"), "build");
+    assert.equal(classifyCommand("git status"), null);
+  });
+});
+
+describe("git_probe + SessionTaskTracker end-to-end", () => {
+  it("captures verbatim user prompt, exact base_commit, diff stats, timing, and checks", () => {
+    const { repoDir, baseCommit } = initTempGitRepo();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bencher-data-"));
+
+    try {
+      let clock = Date.parse("2026-12-15T20:00:00.000Z");
+      const emitted: TaskRecord[] = [];
+      const tracker = new SessionTaskTracker({
+        cwd: repoDir,
+        options: { dataDir, runKind: "live" },
+        now: () => clock,
+        uuid: () => "11111111-1111-4111-8111-111111111111",
+        onRecord: (rec) => {
+          emitted.push(rec);
+          fs.mkdirSync(dataDir, { recursive: true });
+          fs.appendFileSync(path.join(dataDir, "tasks.jsonl"), `${JSON.stringify(rec)}\n`, "utf8");
+        },
+      });
+
+      const prompt = "Add a subtract(a, b) helper to app.py and make sure pytest passes.";
+      tracker.handleChatMessage(
+        {
+          sessionID: "sess-1",
+          model: { providerID: "ollama", modelID: "qwen2.5-coder:32b" },
+          agent: "build",
+        },
+        {
+          message: { id: "msg-user-1", role: "user" },
+          parts: [{ type: "text", text: prompt }],
+        },
+      );
+
+      clock += 2_000;
+      tracker.handleEvent({
+        type: "message.updated",
+        properties: {
+          info: {
+            id: "msg-asst-1",
+            sessionID: "sess-1",
+            role: "assistant",
+            providerID: "ollama",
+            modelID: "qwen2.5-coder:32b",
+            tokens: { input: 1200, output: 300, reasoning: 50, cache: { read: 200 } },
+          },
+        },
+      });
+
+      // Edit file
+      tracker.handleToolBefore({ sessionID: "sess-1", callID: "c1", tool: "edit" });
+      fs.appendFileSync(
+        path.join(repoDir, "app.py"),
+        "\ndef subtract(a, b):\n    return a - b\n",
+        "utf8",
+      );
+      clock += 500;
+      tracker.handleToolAfter({ sessionID: "sess-1", callID: "c1", tool: "edit" }, { output: "ok" });
+
+      // Run pytest after edit
+      tracker.handleToolBefore({
+        sessionID: "sess-1",
+        callID: "c2",
+        tool: "bash",
+        args: { command: "uv run pytest" },
+      });
+      clock += 1_500;
+      tracker.handleToolAfter(
+        { sessionID: "sess-1", callID: "c2", tool: "bash", args: { command: "uv run pytest" } },
+        { output: "2 passed", metadata: { exitCode: 0 } },
+      );
+
+      // Commit the feature
+      execFileSync("git", ["add", "app.py"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-m", "Add subtract helper"], { cwd: repoDir });
+
+      clock += 1_000;
+      tracker.handleEvent({ type: "session.idle", properties: { sessionID: "sess-1" } });
+
+      assert.equal(emitted.length, 1);
+      const rec = emitted[0]!;
+      assert.equal(rec.schema_version, "1.0");
+      assert.equal(rec.prompt, prompt);
+      assert.equal(rec.prompt_sha256, computePromptSha256(prompt));
+      assert.equal(rec.repo.base_commit, baseCommit);
+      assert.equal(rec.repo.base_dirty, false);
+      assert.equal(rec.case_id, computeCaseId(rec.repo.name, rec.repo.remote_url, baseCommit, rec.prompt_sha256));
+      assert.equal(rec.model.provider_id, "ollama");
+      assert.equal(rec.model.model_id, "qwen2.5-coder:32b");
+      assert.equal(rec.duration_ms, 5_000);
+      assert.equal(rec.tool_duration_ms, 2_000);
+      assert.equal(rec.turns_count, 1);
+      assert.equal(rec.tool_calls_total, 2);
+      assert.equal(rec.tool_errors_count, 0);
+      assert.equal(rec.git_end.commits_created.length, 1);
+      assert.equal(rec.git_end.diff_files_count, 1);
+      assert.equal(rec.git_end.diff_insertions, 3);
+      assert.equal(rec.git_end.diff_total_lines, 3);
+      assert.deepEqual(rec.git_end.changed_files, ["app.py"]);
+      assert.equal(rec.checks.length, 1);
+      assert.equal(rec.checks[0]!.kind, "test");
+      assert.equal(rec.checks[0]!.after_last_edit, true);
+      assert.equal(rec.checks[0]!.exit_code, 0);
+      assert.equal(rec.initial_verdict, "completed");
+      assert.equal(rec.tokens?.output, 300);
+      assert.equal(rec.tokens?.tokens_per_sec, 70);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles failing tests after edit as failed and Q&A with no edits as no_op", () => {
+    const { repoDir } = initTempGitRepo();
+    try {
+      let clock = Date.parse("2026-12-15T21:00:00.000Z");
+      const emitted: TaskRecord[] = [];
+      const tracker = new SessionTaskTracker({
+        cwd: repoDir,
+        now: () => clock,
+        onRecord: (rec) => emitted.push(rec),
+      });
+
+      // Turn 1: Q&A (no code changes)
+      tracker.startTask("sess-2", "Explain what app.py does.");
+      clock += 800;
+      tracker.handleEvent({ type: "session.idle", properties: { sessionID: "sess-2" } });
+
+      // Turn 2: Edit + failing test
+      clock += 100;
+      tracker.startTask("sess-2", "Fix edge case in add()");
+      tracker.handleToolBefore({ sessionID: "sess-2", callID: "e1", tool: "edit" });
+      fs.appendFileSync(path.join(repoDir, "app.py"), "# broken\n", "utf8");
+      clock += 200;
+      tracker.handleToolAfter({ sessionID: "sess-2", callID: "e1", tool: "edit" });
+
+      tracker.handleToolBefore({
+        sessionID: "sess-2",
+        callID: "t1",
+        tool: "bash",
+        args: { command: "pytest" },
+      });
+      clock += 300;
+      tracker.handleToolAfter(
+        { sessionID: "sess-2", callID: "t1", tool: "bash", args: { command: "pytest" } },
+        { metadata: { exitCode: 1 } },
+      );
+      tracker.handleEvent({ type: "session.idle", properties: { sessionID: "sess-2" } });
+
+      assert.equal(emitted.length, 2);
+      assert.equal(emitted[0]!.initial_verdict, "no_op");
+      assert.equal(emitted[1]!.initial_verdict, "failed");
+      assert.equal(emitted[1]!.tool_errors_count, 1);
+      assert.ok(emitted[1]!.verdict_reasons.includes("check_failed:test"));
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("integrates via BencherPlugin.setup(ctx) and writes JSONL on session.idle", async () => {
+    const { repoDir } = initTempGitRepo();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bencher-plugin-"));
+    try {
+      const listeners: Array<(args: { event: OpenCodeEvent }) => Promise<void> | void> = [];
+      const hooks = await BencherPlugin.setup({
+        directory: repoDir,
+        options: { dataDir },
+        event: {
+          subscribe: (fn) => listeners.push(fn),
+        },
+      });
+
+      assert.equal(BencherPlugin.id, "bencher");
+      assert.equal(listeners.length, 1);
+
+      await hooks["chat.message"](
+        { sessionID: "cli-1", model: { providerID: "lmstudio", modelID: "deepseek-r1" } },
+        { parts: [{ type: "text", text: "Add docstrings" }] },
+      );
+      await listeners[0]!({ event: { type: "session.idle", properties: { sessionID: "cli-1" } } });
+
+      const jsonlPath = path.join(dataDir, "tasks.jsonl");
+      assert.ok(fs.existsSync(jsonlPath));
+      const lines = fs.readFileSync(jsonlPath, "utf8").trim().split("\n");
+      assert.equal(lines.length, 1);
+      const parsed = JSON.parse(lines[0]!) as TaskRecord;
+      assert.equal(parsed.prompt, "Add docstrings");
+      assert.equal(parsed.model.provider_id, "lmstudio");
+      assert.equal(parsed.model.model_id, "deepseek-r1");
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("probeGitStart and probeGitEnd detect untracked files and base_dirty", () => {
+    const { repoDir, baseCommit } = initTempGitRepo();
+    try {
+      const start = probeGitStart(repoDir);
+      assert.equal(start.base_commit, baseCommit);
+      assert.equal(start.base_dirty, false);
+
+      fs.writeFileSync(path.join(repoDir, "new_file.py"), "x = 1\ny = 2\n", "utf8");
+      const end = probeGitEnd(repoDir, baseCommit);
+      assert.equal(end.working_tree_dirty, true);
+      assert.equal(end.diff_files_count, 1);
+      assert.equal(end.diff_insertions, 2);
+      assert.deepEqual(end.changed_files, ["new_file.py"]);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+});

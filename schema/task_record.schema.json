@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bencher.local/schema/task_record.schema.json",
+  "title": "BencherTaskRecord",
+  "description": "Immutable append-only record capturing a coding task's reproducible benchmark input (user prompt + base commit), performance metrics, code change footprint, and automated completion signals.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "task_id",
+    "case_id",
+    "source",
+    "run_kind",
+    "session_id",
+    "prompt",
+    "prompt_sha256",
+    "repo",
+    "model",
+    "started_at",
+    "ended_at",
+    "duration_ms",
+    "tool_duration_ms",
+    "turns_count",
+    "tool_calls_total",
+    "tool_errors_count",
+    "git_end",
+    "session_status",
+    "checks",
+    "initial_verdict",
+    "verdict_reasons"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "case_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Deterministic identifier derived from repo + base_commit + prompt_sha256 for grouping benchmark replays across models."
+    },
+    "source": {
+      "type": "string",
+      "enum": ["opencode-v2", "manual", "replay"]
+    },
+    "run_kind": {
+      "type": "string",
+      "enum": ["live", "benchmark_replay"]
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "prompt": {
+      "type": "string",
+      "description": "Verbatim user prompt that initiated this coding task."
+    },
+    "prompt_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "repo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "root", "remote_url", "branch", "base_commit", "base_dirty"],
+      "properties": {
+        "name": { "type": "string" },
+        "root": { "type": ["string", "null"] },
+        "remote_url": { "type": ["string", "null"] },
+        "branch": { "type": ["string", "null"] },
+        "base_commit": {
+          "type": ["string", "null"],
+          "description": "Exact git HEAD commit SHA before the prompt ran."
+        },
+        "base_dirty": {
+          "type": "boolean",
+          "description": "True if uncommitted changes existed before the task started."
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider_id", "model_id", "agent"],
+      "properties": {
+        "provider_id": { "type": ["string", "null"] },
+        "model_id": { "type": ["string", "null"] },
+        "agent": { "type": ["string", "null"] }
+      }
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "ended_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "tool_duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "tokens": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["input", "output", "reasoning", "cache_read", "tokens_per_sec"],
+      "properties": {
+        "input": { "type": ["integer", "null"], "minimum": 0 },
+        "output": { "type": ["integer", "null"], "minimum": 0 },
+        "reasoning": { "type": ["integer", "null"], "minimum": 0 },
+        "cache_read": { "type": ["integer", "null"], "minimum": 0 },
+        "tokens_per_sec": { "type": ["number", "null"], "minimum": 0 }
+      }
+    },
+    "turns_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "tool_calls_total": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "tool_errors_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "git_end": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "head_commit",
+        "commits_created",
+        "working_tree_dirty",
+        "diff_files_count",
+        "diff_insertions",
+        "diff_deletions",
+        "diff_total_lines",
+        "changed_files"
+      ],
+      "properties": {
+        "head_commit": { "type": ["string", "null"] },
+        "commits_created": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "working_tree_dirty": { "type": "boolean" },
+        "diff_files_count": { "type": "integer", "minimum": 0 },
+        "diff_insertions": { "type": "integer", "minimum": 0 },
+        "diff_deletions": { "type": "integer", "minimum": 0 },
+        "diff_total_lines": { "type": "integer", "minimum": 0 },
+        "changed_files": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "session_status": {
+      "type": "string",
+      "enum": ["idle", "error", "aborted"]
+    },
+    "error_message": {
+      "type": ["string", "null"]
+    },
+    "last_edit_at": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "command", "exit_code", "duration_ms", "ran_at", "after_last_edit"],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["test", "lint", "typecheck", "build", "other"]
+          },
+          "command": { "type": "string" },
+          "exit_code": { "type": ["integer", "null"] },
+          "duration_ms": { "type": ["integer", "null"], "minimum": 0 },
+          "ran_at": { "type": "string", "format": "date-time" },
+          "after_last_edit": { "type": "boolean" }
+        }
+      }
+    },
+    "initial_verdict": {
+      "type": "string",
+      "enum": ["completed", "likely_completed", "partial", "failed", "no_op"]
+    },
+    "verdict_reasons": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

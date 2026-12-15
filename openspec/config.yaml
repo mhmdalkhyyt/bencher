@@ -1,0 +1,26 @@
+schema: spec-driven
+skillsScope: project
+
+context: |
+  - Append-only JSONL only: raw task records (`tasks.jsonl`) and post-session enrichments (`enrichments.jsonl`) must never be mutated in place.
+  - Automated heuristics only: task completion verdicts must come solely from observable automated signals (session status, test/build/lint exit codes, git diffs/commits, branch/PR merges), never manual ratings or LLM judges.
+  - OpenCode v2 CLI compatibility: the TypeScript plugin must target OpenCode v2 (`@opencode/plugin`), work across both interactive `opencode` sessions and one-shot `opencode run` commands, and remain fail-open so collector errors never break or block a session.
+  - Single schema contract: any change to record fields must update `schema/`, `plugin/`, and `src/bencher/` together and keep cross-language parity tests passing.
+  - Cross-platform: designs and tasks must work on Windows, macOS, and Linux.
+
+rules:
+  proposal:
+    - Explicitly list what is out of scope (non-goals).
+  specs:
+    - Write testable behavioral requirements using SHALL/MUST and Given/When/Then scenarios.
+  tasks:
+    - Include verification tasks for Python (`pytest`, `ruff`), TypeScript (`node --test`), and `tests/test_schema_parity.py` whenever schema or plugin behavior changes.
+
+operations:
+  apply:
+    guidance:
+      - Run Python, TypeScript, and schema-parity test suites before marking implementation tasks complete.
+      - Keep changes minimal and scoped strictly to the active change's tasks.
+  archive:
+    guidance:
+      - Run `openspec validate --specs` after syncing deltas and summarize every spec updated.

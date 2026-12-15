@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bencher.local/schema/enrichment.schema.json",
+  "title": "BencherEnrichmentRecord",
+  "description": "Append-only post-session enrichment linking delayed git commits, branch merges, and PR/CI outcomes to an immutable TaskRecord.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "enrichment_id",
+    "task_id",
+    "checked_at",
+    "git_post_session",
+    "pr"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "enrichment_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "checked_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "git_post_session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commits_after_session", "branch_merged", "default_branch"],
+      "properties": {
+        "commits_after_session": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "branch_merged": { "type": "boolean" },
+        "default_branch": { "type": ["string", "null"] }
+      }
+    },
+    "pr": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["number", "state", "ci_conclusion", "merged_at"],
+      "properties": {
+        "number": { "type": "integer", "minimum": 1 },
+        "state": {
+          "type": "string",
+          "enum": ["open", "merged", "closed"]
+        },
+        "ci_conclusion": {
+          "type": "string",
+          "enum": ["success", "failure", "pending", "unknown"]
+        },
+        "merged_at": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        }
+      }
+    }
+  }
+}
