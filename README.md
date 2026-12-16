@@ -34,6 +34,19 @@ Add the plugin path to your global `~/.config/opencode/opencode.json` (or a proj
 
 You can also set `BENCHER_DATA_DIR` (defaults to `~/.bencher/data`) and `BENCHER_RUN_KIND=benchmark_replay` when replaying exported benchmark cases with `opencode run`.
 
+### Start recording with `/b-rec`
+
+Nothing is recorded until you ask for it. In an OpenCode session:
+
+| Command | Effect |
+|---|---|
+| `/b-rec` | Record every following prompt in this session |
+| `/b-rec <task>` | Start recording and send `<task>` as the first recorded prompt |
+| `/b-rec stop` | Stop recording (a task in progress is still saved) |
+| `/b-rec status` | Show whether this session is recording |
+
+Replays (`BENCHER_RUN_KIND=benchmark_replay`) record automatically. To record everything without `/b-rec`, set the plugin option `"autoRecord": true` or `BENCHER_AUTO_RECORD=1`.
+
 ## Python CLI
 
 ```bash

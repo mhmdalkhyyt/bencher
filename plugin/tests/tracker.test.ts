@@ -8,13 +8,14 @@ import { describe, it } from "node:test";
 import {
   BencherPlugin,
   SessionTaskTracker,
+  parseRecCommand,
   classifyCommand,
   computeCaseId,
   computePromptSha256,
   probeGitEnd,
   probeGitStart,
 } from "../src/index.ts";
-import type { OpenCodeEvent, TaskRecord } from "../src/types.ts";
+import type { CommandDefinition, OpenCodeEvent, TaskRecord } from "../src/types.ts";
 
 function initTempGitRepo(): { repoDir: string; baseCommit: string } {
   const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "bencher-git-test-"));
@@ -52,7 +53,7 @@ describe("git_probe + SessionTaskTracker end-to-end", () => {
       const emitted: TaskRecord[] = [];
       const tracker = new SessionTaskTracker({
         cwd: repoDir,
-        options: { dataDir, runKind: "live" },
+        options: { dataDir, runKind: "live", autoRecord: true },
         now: () => clock,
         uuid: () => "11111111-1111-4111-8111-111111111111",
         onRecord: (rec) => {
@@ -160,6 +161,7 @@ describe("git_probe + SessionTaskTracker end-to-end", () => {
       const emitted: TaskRecord[] = [];
       const tracker = new SessionTaskTracker({
         cwd: repoDir,
+        options: { autoRecord: true },
         now: () => clock,
         onRecord: (rec) => emitted.push(rec),
       });
@@ -205,22 +207,46 @@ describe("git_probe + SessionTaskTracker end-to-end", () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bencher-plugin-"));
     try {
       const listeners: Array<(args: { event: OpenCodeEvent }) => Promise<void> | void> = [];
+      const commands: CommandDefinition[] = [];
+      const synthetic: string[] = [];
       const hooks = await BencherPlugin.setup({
         directory: repoDir,
         options: { dataDir },
         event: {
           subscribe: (fn) => listeners.push(fn),
         },
+        command: {
+          transform: (fn) => fn({ add: (def) => commands.push(def) }),
+        },
+        session: {
+          synthetic: ({ text }) => {
+            synthetic.push(text);
+          },
+        },
       });
 
       assert.equal(BencherPlugin.id, "bencher");
       assert.equal(listeners.length, 1);
-
-      await hooks["chat.message"](
-        { sessionID: "cli-1", model: { providerID: "lmstudio", modelID: "deepseek-r1" } },
-        { parts: [{ type: "text", text: "Add docstrings" }] },
+      assert.deepEqual(
+        commands.map((c) => c.name),
+        ["b-rec"],
       );
-      await listeners[0]!({ event: { type: "session.idle", properties: { sessionID: "cli-1" } } });
+
+      const sendPrompt = async (text: string) => {
+        await hooks["chat.message"](
+          { sessionID: "cli-1", model: { providerID: "lmstudio", modelID: "deepseek-r1" } },
+          { parts: [{ type: "text", text }] },
+        );
+        await listeners[0]!({ event: { type: "session.idle", properties: { sessionID: "cli-1" } } });
+      };
+
+      // Not recording yet: nothing is written.
+      await sendPrompt("Quick question, not a task");
+      assert.equal(fs.existsSync(path.join(dataDir, "tasks.jsonl")), false);
+
+      await commands[0]!.execute({ sessionID: "cli-1", prompt: { text: "" } });
+      assert.match(synthetic[0]!, /recording on/);
+      await sendPrompt("Add docstrings");
 
       const jsonlPath = path.join(dataDir, "tasks.jsonl");
       assert.ok(fs.existsSync(jsonlPath));
@@ -234,6 +260,87 @@ describe("git_probe + SessionTaskTracker end-to-end", () => {
       fs.rmSync(repoDir, { recursive: true, force: true });
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it("records only after /b-rec, per session, and keeps the in-progress task on stop", () => {
+    const { repoDir } = initTempGitRepo();
+    try {
+      const emitted: TaskRecord[] = [];
+      const tracker = new SessionTaskTracker({
+        cwd: repoDir,
+        options: { runKind: "live" },
+        onRecord: (rec) => emitted.push(rec),
+      });
+      const idle = (sessionID: string) =>
+        tracker.handleEvent({ type: "session.idle", properties: { sessionID } });
+      const prompt = (sessionID: string, text: string, id?: string) =>
+        tracker.handleChatMessage({ sessionID, messageID: id }, { parts: [{ type: "text", text }] });
+
+      prompt("a", "before rec");
+      idle("a");
+      assert.equal(emitted.length, 0);
+      assert.match(tracker.handleRecCommand("a", "status").message, /off/);
+
+      // Typed as a plain message (fallback path): handled, never recorded itself.
+      prompt("a", "/b-rec", "m1");
+      prompt("a", "first task");
+      prompt("b", "other session task");
+      idle("a");
+      idle("b");
+      assert.deepEqual(
+        emitted.map((r) => r.prompt),
+        ["first task"],
+      );
+
+      prompt("a", "second task");
+      assert.match(tracker.handleRecCommand("a", "stop").message, /still be saved/);
+      idle("a");
+      prompt("a", "after stop");
+      idle("a");
+      assert.deepEqual(
+        emitted.map((r) => r.prompt),
+        ["first task", "second task"],
+      );
+
+      // "/b-rec <task>" typed as text records the task text.
+      prompt("c", "/b-rec add a --json flag", "m2");
+      idle("c");
+      assert.equal(emitted.at(-1)!.prompt, "add a --json flag");
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("records automatically for benchmark replays", () => {
+    const { repoDir } = initTempGitRepo();
+    try {
+      const emitted: TaskRecord[] = [];
+      const make = (autoRecord?: boolean) =>
+        new SessionTaskTracker({
+          cwd: repoDir,
+          options: { runKind: "benchmark_replay", autoRecord },
+          onRecord: (rec) => emitted.push(rec),
+        });
+      for (const tracker of [make(), make(false)]) {
+        tracker.handleChatMessage({ sessionID: "r" }, { parts: [{ type: "text", text: "replay" }] });
+        tracker.handleEvent({ type: "session.idle", properties: { sessionID: "r" } });
+      }
+      assert.equal(emitted.length, 1);
+      assert.equal(emitted[0]!.run_kind, "benchmark_replay");
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses /b-rec arguments", () => {
+    assert.deepEqual(parseRecCommand(""), { action: "start", taskText: null });
+    assert.deepEqual(parseRecCommand("/b-rec"), { action: "start", taskText: null });
+    assert.deepEqual(parseRecCommand("/b-rec stop"), { action: "stop" });
+    assert.deepEqual(parseRecCommand("STATUS"), { action: "status" });
+    assert.deepEqual(parseRecCommand("/b-rec fix the parser"), {
+      action: "start",
+      taskText: "fix the parser",
+    });
   });
 
   it("probeGitStart and probeGitEnd detect untracked files and base_dirty", () => {

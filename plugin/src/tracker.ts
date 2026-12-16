@@ -35,6 +35,40 @@ export function computeCaseId(
   return crypto.createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 16);
 }
 
+export const REC_COMMAND = "b-rec";
+
+export type RecCommand =
+  | { action: "start"; taskText: string | null }
+  | { action: "stop" }
+  | { action: "status" };
+
+/**
+ * Parse `/b-rec` arguments. Accepts the bare argument string ("stop") or the full text
+ * ("/b-rec stop"). Anything that isn't stop/status/start is task text for a start.
+ */
+export function parseRecCommand(text: string): RecCommand {
+  let rest = text.trim();
+  const prefix = new RegExp(`^/?${REC_COMMAND}(?=\\s|$)`, "i");
+  rest = rest.replace(prefix, "").trim();
+  const word = rest.toLowerCase();
+  if (word === "stop" || word === "off") return { action: "stop" };
+  if (word === "status") return { action: "status" };
+  if (word === "" || word === "start" || word === "on") return { action: "start", taskText: null };
+  return { action: "start", taskText: rest };
+}
+
+/** True when a user prompt is the /b-rec command typed as plain text. */
+export function isRecCommandText(text: string): boolean {
+  return new RegExp(`^\\s*/${REC_COMMAND}(?=\\s|$)`, "i").test(text);
+}
+
+export interface RecCommandResult {
+  recording: boolean;
+  message: string;
+  /** Task text to submit as a recorded prompt (for `/b-rec <task text>`). */
+  taskText: string | null;
+}
+
 interface PendingToolCall {
   tool: string;
   startedAtMs: number;
@@ -153,6 +187,9 @@ export class SessionTaskTracker {
   private readonly now: () => number;
   private readonly uuid: () => string;
   private readonly onRecord: (record: TaskRecord) => void;
+  private readonly autoRecord: boolean;
+  private readonly recordingSessions = new Set<string>();
+  private readonly handledCommandMessages = new Set<string>();
 
   constructor(deps: TrackerDeps) {
     this.cwd = deps.options?.workingDir || deps.cwd || process.cwd();
@@ -162,6 +199,10 @@ export class SessionTaskTracker {
       deps.options?.runKind ??
       (envRunKind === "benchmark_replay" ? "benchmark_replay" : "live");
     this.debug = Boolean(deps.options?.debug || process.env.BENCHER_DEBUG === "1");
+    const envAuto = process.env.BENCHER_AUTO_RECORD;
+    this.autoRecord =
+      deps.options?.autoRecord ??
+      (envAuto === "1" || envAuto === "true" ? true : this.runKind === "benchmark_replay");
     this.gitProbe = deps.gitProbe ?? defaultGitProbe;
     this.now = deps.now ?? (() => Date.now());
     this.uuid = deps.uuid ?? (() => crypto.randomUUID());
@@ -173,11 +214,65 @@ export class SessionTaskTracker {
     return this.dataDir;
   }
 
+  isRecording(sessionId: string): boolean {
+    return this.autoRecord || this.recordingSessions.has(sessionId);
+  }
+
+  startRecording(sessionId: string): void {
+    this.recordingSessions.add(sessionId);
+  }
+
+  /** Stop recording new tasks. A task already in progress still finishes and is written. */
+  stopRecording(sessionId: string): void {
+    this.recordingSessions.delete(sessionId);
+  }
+
+  handleRecCommand(sessionId: string, text: string): RecCommandResult {
+    const cmd = parseRecCommand(text);
+    if (cmd.action === "start") {
+      this.startRecording(sessionId);
+      return {
+        recording: true,
+        taskText: cmd.taskText,
+        message: cmd.taskText
+          ? "bencher: recording on. Recording this task."
+          : "bencher: recording on. Your next prompts in this session will be recorded. Use /b-rec stop to stop.",
+      };
+    }
+    if (cmd.action === "stop") {
+      const inProgress = this.activeTasks.has(sessionId);
+      this.stopRecording(sessionId);
+      return {
+        recording: this.isRecording(sessionId),
+        taskText: null,
+        message: inProgress
+          ? "bencher: recording off. The task in progress will still be saved."
+          : "bencher: recording off.",
+      };
+    }
+    const on = this.isRecording(sessionId);
+    return {
+      recording: on,
+      taskText: null,
+      message: on
+        ? `bencher: recording is on${this.autoRecord ? " (automatic)" : ""}.`
+        : "bencher: recording is off. Run /b-rec to start.",
+    };
+  }
+
   startTask(
     sessionId: string,
     prompt: string,
     opts?: { messageId?: string | null; model?: Partial<ModelInfo>; cwd?: string },
   ): void {
+    if (isRecCommandText(prompt)) {
+      // Fallback: the host passed "/b-rec ..." through as a prompt. Handle it, never record it.
+      if (opts?.messageId && this.handledCommandMessages.has(opts.messageId)) return;
+      if (opts?.messageId) this.handledCommandMessages.add(opts.messageId);
+      const result = this.handleRecCommand(sessionId, prompt);
+      if (!result.taskText) return;
+      prompt = result.taskText;
+    }
     const existing = this.activeTasks.get(sessionId);
     if (existing) {
       if (opts?.messageId && existing.promptMessageId === opts.messageId) {
@@ -189,6 +284,8 @@ export class SessionTaskTracker {
       // Previous turn did not emit an explicit idle before a new prompt arrived; finalize it cleanly.
       this.finalizeTask(sessionId, "idle", null);
     }
+
+    if (!this.isRecording(sessionId)) return;
 
     const startedAtMs = this.now();
     const taskCwd = opts?.cwd || this.cwd;
