@@ -81,6 +81,8 @@ export interface BencherPluginOptions {
   runKind?: RunKind;
   workingDir?: string;
   debug?: boolean;
+  /** Record every prompt without /b-rec. Defaults to true only for benchmark_replay runs. */
+  autoRecord?: boolean;
 }
 
 export interface OpenCodeEvent {
@@ -124,4 +126,36 @@ export interface OpenCodePluginContext {
   event?: {
     subscribe?: (handler: (args: { event: OpenCodeEvent }) => Promise<void> | void) => void;
   };
+  command?: {
+    transform?: (fn: (editor: CommandEditor) => void) => Promise<void> | void;
+  };
+  session?: {
+    synthetic?: (input: { sessionID: string; text: string }) => Promise<unknown> | unknown;
+    prompt?: (input: {
+      sessionID: string;
+      prompt: CommandPromptInput;
+      delivery?: "steer" | "queue";
+    }) => Promise<unknown> | unknown;
+  };
+}
+
+export interface CommandPromptInput {
+  text?: string;
+  [key: string]: unknown;
+}
+
+export interface CommandInvocation {
+  sessionID: string;
+  prompt?: CommandPromptInput;
+  delivery?: "steer" | "queue";
+}
+
+export interface CommandDefinition {
+  name: string;
+  description?: string;
+  execute: (input: CommandInvocation) => Promise<void>;
+}
+
+export interface CommandEditor {
+  add: (definition: CommandDefinition) => void;
 }

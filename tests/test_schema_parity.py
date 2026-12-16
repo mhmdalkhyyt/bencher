@@ -40,7 +40,7 @@ import path from "node:path";
 
 const repoDir = {str(repo)!r};
 const dataDir = {str(data_dir)!r};
-const tracker = new SessionTaskTracker({{ cwd: repoDir, options: {{ dataDir }} }});
+const tracker = new SessionTaskTracker({{ cwd: repoDir, options: {{ dataDir, autoRecord: true }} }});
 tracker.handleChatMessage(
   {{ sessionID: "parity-1", model: {{ providerID: "ollama", modelID: "qwen2.5-coder:32b" }}, agent: "build" }},
   {{ parts: [{{ type: "text", text: "Add greeting helper" }}] }},

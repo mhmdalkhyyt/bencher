@@ -34,6 +34,19 @@ Add the plugin path to your global `~/.config/opencode/opencode.json` (or a proj
 
 You can also set `BENCHER_DATA_DIR` (defaults to `~/.bencher/data`) and `BENCHER_RUN_KIND=benchmark_replay` when replaying exported benchmark cases with `opencode run`.
 
+### Start recording with `/b-rec`
+
+Nothing is recorded until you ask for it. In an OpenCode session:
+
+| Command | Effect |
+|---|---|
+| `/b-rec` | Record every following prompt in this session |
+| `/b-rec <task>` | Start recording and send `<task>` as the first recorded prompt |
+| `/b-rec stop` | Stop recording (a task in progress is still saved) |
+| `/b-rec status` | Show whether this session is recording |
+
+Replays (`BENCHER_RUN_KIND=benchmark_replay`) record automatically. To record everything without `/b-rec`, set the plugin option `"autoRecord": true` or `BENCHER_AUTO_RECORD=1`.
+
 ## Python CLI
 
 ```bash
@@ -52,9 +65,31 @@ uv run bencher leaderboard --shared-only
 # Export clean, deduplicated (prompt + base_commit) benchmark cases for local LLM replay
 uv run bencher dataset export --out data/benchmark_cases.jsonl
 
-# Append post-session git enrichment (later commits & branch merges)
-uv run bencher enrich
+# Append post-session git enrichment (later commits, branch merges, and for live tasks
+# at least 7 days old: how many committed lines survive on the default branch, and reverts)
+uv run bencher enrich --survival-days 7
+
+# Warn about cases that can't be strongly graded: not committed, no tests, or not pushed
+uv run bencher case check --cases data/benchmark_cases.jsonl
+
+# Mine hidden tests from each case's accepted commit: they must fail at base_commit and
+# pass at the accepted commit on every run. Results go to hidden_tests.jsonl.
+uv run bencher dataset mine-tests --cases data/benchmark_cases.jsonl \
+  --test-cmd "myrepo=uv run pytest {files}" --setup "myrepo=uv sync" --runs 3
 ```
+
+### Evidence grades
+
+Every verdict comes with an `evidence_grade` (shown by `bencher stats`):
+
+| Grade | Evidence |
+|---|---|
+| `strong` | Hidden tests from your accepted commit ran against the attempt (replays) |
+| `medium` | Test/lint/build checks ran after the last edit |
+| `weak` | Only git signals: commits, merges, PR state, survival, reverts |
+| `none` | Nothing beyond session status and diff size |
+
+`case check` and `mine-tests` only read your repository; tests run in a temporary git worktree that is removed afterwards.
 
 ## Spec-Driven Development with OpenSpec
 

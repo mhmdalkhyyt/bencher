@@ -16,6 +16,15 @@ CheckKind = Literal["test", "lint", "typecheck", "build", "other"]
 Verdict = Literal["completed", "likely_completed", "partial", "failed", "no_op"]
 PRState = Literal["open", "merged", "closed"]
 CIConclusion = Literal["success", "failure", "pending", "unknown"]
+EvidenceGrade = Literal["strong", "medium", "weak", "none"]
+HiddenTestInvalidReason = Literal[
+    "passes_before_change",
+    "fails_after_change",
+    "flaky",
+    "setup_failed",
+    "timeout",
+    "missing_test_file",
+]
 
 
 def compute_prompt_sha256(prompt: str) -> str:
@@ -144,6 +153,19 @@ class PRSignals(BaseModel):
     merged_at: datetime | None = None
 
 
+class SurvivalSignals(BaseModel):
+    """How much of a live task's committed work still exists on the default branch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    default_branch: str
+    days_since_session: int = Field(ge=0)
+    on_default_branch: bool
+    lines_added: int = Field(ge=0)
+    lines_surviving: int = Field(ge=0)
+    reverted: bool = False
+
+
 class EnrichmentRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -153,3 +175,33 @@ class EnrichmentRecord(BaseModel):
     checked_at: datetime
     git_post_session: GitPostSessionSignals
     pr: PRSignals | None = None
+    survival: SurvivalSignals | None = None
+
+
+class HiddenTestFile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1)
+    blob_sha: str = Field(min_length=1)
+
+
+class HiddenTestSpec(BaseModel):
+    """Validated hidden tests mined from a case's accepted solution (append-only)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: SchemaVersion = "1.0"
+    spec_id: str = Field(min_length=1)
+    case_id: str = Field(min_length=1)
+    repo_name: str
+    base_commit: str = Field(min_length=1)
+    accepted_commit: str = Field(min_length=1)
+    test_files: list[HiddenTestFile] = Field(min_length=1)
+    test_command: str = Field(min_length=1)
+    setup_command: str | None = None
+    runs: int = Field(ge=1)
+    fail_before_exit_code: int | None = None
+    pass_after_exit_codes: list[int | None] = Field(default_factory=list)
+    valid: bool
+    invalid_reason: HiddenTestInvalidReason | None = None
+    created_at: datetime
