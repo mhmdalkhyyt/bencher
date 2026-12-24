@@ -16,14 +16,14 @@ Turn your real `opencode` CLI coding sessions into a **reproducible benchmark da
 
 ## Connecting the OpenCode v2 CLI Plugin
 
-Add the plugin path to your global `~/.config/opencode/opencode.json` (or a project's `opencode.json`):
+Add the plugin **directory** to your global `~/.config/opencode/opencode.json` (or a project's `opencode.json`). OpenCode v2 skips a `plugins` entry that points at a single file, so point it at the `plugin` folder:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "h:/Projects/bencher/plugin/src/index.ts",
+      "package": "h:/Projects/bencher/plugin",
       "options": {
         "dataDir": "~/.bencher/data"
       }
@@ -32,7 +32,30 @@ Add the plugin path to your global `~/.config/opencode/opencode.json` (or a proj
 }
 ```
 
+Checked with OpenCode 2.6.7: the plugin loads from that folder, its `options` reach the plugin, and prompts, model, tokens, tool calls and test commands are recorded.
+
 You can also set `BENCHER_DATA_DIR` (defaults to `~/.bencher/data`) and `BENCHER_RUN_KIND=benchmark_replay` when replaying exported benchmark cases with `opencode run`.
+
+### What a recording holds
+
+Each finished task becomes one line in `tasks.jsonl`. It holds the prompt, the repo, the starting commit, and the model and agent. It also holds the timing, the token counts and cost, the number of turns and tool calls, the code changes (files and lines), any commits, and every test, lint, typecheck or build command with its exit code. `bencher enrich` later adds whether you kept the change: lines that survive on the default branch, and reverts.
+
+**Secrets are removed before anything is written.** This covers API keys (OpenAI, Anthropic, GitHub, AWS, Google, Slack, Stripe), private keys, bearer tokens and JWTs, passwords in URLs, and `KEY=value` style secrets. Each one is replaced with `[REDACTED:<kind>]`, and the record lists what was removed in `redactions`. A record with a non-empty `redactions` list doesn't hold your prompt verbatim, so a replay of it isn't byte-identical. Set the plugin option `"redact": false` to turn this off.
+
+**Records are versioned.** Every line carries `schema_version`, which is currently `1.1` (`1.1` added `tokens.cost_usd` and `redactions`). The Python tools read every older version. A line from a newer bencher is reported by `bencher validate` with a hint to upgrade, and the rest of the file still loads.
+
+### Start recording with `/b-rec`
+
+Nothing is recorded until you ask for it. In an OpenCode session:
+
+| Command | Effect |
+|---|---|
+| `/b-rec` | Record every following prompt in this session |
+| `/b-rec <task>` | Start recording and send `<task>` as the first recorded prompt |
+| `/b-rec stop` | Stop recording (a task in progress is still saved) |
+| `/b-rec status` | Show whether this session is recording |
+
+Replays (`BENCHER_RUN_KIND=benchmark_replay`) record automatically. To record everything without `/b-rec`, set the plugin option `"autoRecord": true` or `BENCHER_AUTO_RECORD=1`.
 
 ## Python CLI
 
@@ -52,9 +75,31 @@ uv run bencher leaderboard --shared-only
 # Export clean, deduplicated (prompt + base_commit) benchmark cases for local LLM replay
 uv run bencher dataset export --out data/benchmark_cases.jsonl
 
-# Append post-session git enrichment (later commits & branch merges)
-uv run bencher enrich
+# Append post-session git enrichment (later commits, branch merges, and for live tasks
+# at least 7 days old: how many committed lines survive on the default branch, and reverts)
+uv run bencher enrich --survival-days 7
+
+# Warn about cases that can't be strongly graded: not committed, no tests, or not pushed
+uv run bencher case check --cases data/benchmark_cases.jsonl
+
+# Mine hidden tests from each case's accepted commit: they must fail at base_commit and
+# pass at the accepted commit on every run. Results go to hidden_tests.jsonl.
+uv run bencher dataset mine-tests --cases data/benchmark_cases.jsonl \
+  --test-cmd "myrepo=uv run pytest {files}" --setup "myrepo=uv sync" --runs 3
 ```
+
+### Evidence grades
+
+Every verdict comes with an `evidence_grade` (shown by `bencher stats`):
+
+| Grade | Evidence |
+|---|---|
+| `strong` | Hidden tests from your accepted commit ran against the attempt (replays) |
+| `medium` | Test/lint/build checks ran after the last edit |
+| `weak` | Only git signals: commits, merges, PR state, survival, reverts |
+| `none` | Nothing beyond session status and diff size |
+
+`case check` and `mine-tests` only read your repository; tests run in a temporary git worktree that is removed afterwards.
 
 ## Spec-Driven Development with OpenSpec
 

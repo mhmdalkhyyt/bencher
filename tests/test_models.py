@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -103,3 +104,25 @@ def test_model_display_name_avoids_duplicate_provider_prefix() -> None:
     m2 = ModelInfo(provider_id="ollama", model_id="ollama/qwen2.5-coder:32b")
     assert m1.display_name == "ollama/qwen2.5-coder:32b"
     assert m2.display_name == "ollama/qwen2.5-coder:32b"
+
+
+def test_old_and_new_schema_versions_load_and_newer_versions_explain_themselves(
+    tmp_path: Path,
+) -> None:
+    v10 = make_task(task_id="old").model_dump(mode="json", exclude={"redactions"})
+    v10["schema_version"] = "1.0"
+    v10["tokens"].pop("cost_usd")
+    v11 = make_task(task_id="new").model_dump(mode="json")
+    v11["redactions"] = [{"field": "prompt", "kind": "openai_key", "count": 1}]
+    v11["tokens"]["cost_usd"] = 0.02
+    future = dict(v11, task_id="future", schema_version="9.0")
+
+    path = tmp_path / "tasks.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in (v10, v11, future)) + "\n", encoding="utf-8")
+    tasks, errors = load_tasks(tmp_path)
+
+    assert [t.task_id for t in tasks] == ["old", "new"]
+    assert tasks[0].schema_version == "1.0" and tasks[0].is_verbatim
+    assert tasks[1].schema_version == "1.1" and not tasks[1].is_verbatim
+    assert tasks[1].tokens is not None and tasks[1].tokens.cost_usd == 0.02
+    assert len(errors) == 1 and "newer than this bencher understands" in errors[0].message

@@ -24,7 +24,7 @@ bencher/
 ├── .agents/skills/             # Project-scoped OpenSpec workflow skills (OpenCode & Antigravity)
 ├── schema/                     # Shared JSON Schema contracts (source of truth)
 ├── plugin/                     # OpenCode v2 CLI plugin (TypeScript, @opencode/plugin)
-├── src/bencher/                # Python package: models, JSONL I/O, heuristics, ranking, dataset, enricher, CLI
+├── src/bencher/                # Python package: models, JSONL I/O, heuristics, ranking, dataset, enricher, verification, CLI
 ├── tests/                      # Python + cross-language schema parity test suite (pytest)
 └── data/                       # Local append-only .jsonl output (gitignored by default)
 ```
@@ -47,13 +47,16 @@ This repository uses **OpenSpec** (`@fission-ai/openspec`, schema: `spec-driven`
 2. **Automated heuristics only**
    - Task completion verdicts are computed solely from observable, automated signals (session error/idle state, git diffs and commits, detected test/build command exit codes, and optional PR/CI status).
    - Always store the **raw observable signals** alongside any computed verdict so heuristic rules can be refined and re-run retroactively over historical records.
+   - Every verdict carries an `evidence_grade` (`strong` hidden tests from the accepted commit, `medium` post-edit checks, `weak` git signals only, `none`). Never let a weaker signal override a stronger one.
+   - Commands that need a checkout (hidden-test mining, replays) run in a temporary detached git worktree, never in the user's source repository.
 3. **Reproducible benchmark inputs & efficiency metrics**
    - Always capture the verbatim user `prompt` (plus deterministic `case_id` / `prompt_sha256`), `repo_name`/`repo_remote_url`, and exact `base_commit` SHA (with `base_dirty` flag) at task start so tasks can be replayed later on new local LLMs.
    - Always record model identity (`model_id`, `provider_id`), execution timing (`duration_ms`, `tool_duration_ms`, token throughput when available), and code-change footprint (`diff_files_count`, `diff_insertions`, `diff_deletions`, `diff_total_lines`, `changed_files`) so models can be ranked by completion, minimal code changes, and speed.
 4. **Fail-open plugin behavior**
    - The OpenCode v2 plugin must never crash, hang, or block an active OpenCode session. Catch and log internal collector errors quietly and avoid slow synchronous work on hot tool-execution hooks.
 5. **Single schema contract**
-   - Every record must carry a `schema_version` field.
+   - Every record must carry a `schema_version` field. Format changes are additive and bump the version (task records are at `1.1`); readers must keep accepting every older version, and report a newer one instead of failing the whole file.
+   - The plugin removes secrets from prompts, check commands and error messages before writing, and lists them in `redactions`; a non-empty list means the text is not verbatim.
    - Any change to record fields must update the JSON Schema in `schema/`, the TypeScript types in `plugin/`, and the Python models in `src/bencher/` together, verified by cross-language fixture tests.
 6. **Keep local data out of git**
    - `data/` is gitignored by default. Never commit real session transcripts, local task logs, or secrets.
@@ -63,7 +66,8 @@ This repository uses **OpenSpec** (`@fission-ai/openspec`, schema: `spec-driven`
 - Target **OpenCode v2** (`@opencode/plugin`, `Plugin.define(...)`) configured via `"plugins"` in `~/.config/opencode/opencode.json` (global CLI use across repos) or project `opencode.json` / `opencode.jsonc` — do not use legacy v1 `@opencode-ai/plugin` APIs.
 - Support both interactive `opencode` CLI sessions (multi-turn `session.idle` boundaries) and single-shot `opencode run` commands (flush JSONL reliably before CLI exit).
 - Support a configurable output path (plugin option `dataDir` or `BENCHER_DATA_DIR`, defaulting to a single central location such as `~/.bencher/data` for global CLI use rather than scattering `data/` directories into every target repo).
-- Always verify hook and event payload shapes against the installed `@opencode/plugin` type definitions rather than guessing.
+- Always verify hook and event payload shapes against the installed `@opencode/plugin` type definitions rather than guessing. The plugin is checked against `@opencode/plugin` 2.6.7: `setup(ctx)` returns a cleanup; prompts come from `ctx.session.hook("prompt")`, model/turns/tokens/cost from `session.step.*` events, task end from `session.execution.succeeded` / `session.idle`, tool calls from `ctx.tool.hook("execute.before"|"execute.after")` (the `shell` tool reports `output.exitCode`).
+- OpenCode v2 skips `plugins` entries that point at a single file; configure the `plugin/` directory (its `package.json` points at `src/index.ts`).
 - Keep the plugin self-contained for raw capture: append raw session/task records directly to JSONL from the plugin so data capture never depends on a Python subprocess being available at hook time.
 
 ## Python Guidelines (`src/bencher/`)
