@@ -128,6 +128,7 @@ export type OpenCodeEvent =
       };
     }
   | { type: "session.idle"; data: { sessionID: string } }
+  | { type: "session.execution.succeeded"; data: { sessionID: string } }
   | {
       type: "session.execution.failed";
       data: { sessionID: string; error?: { type?: string; message?: string } };

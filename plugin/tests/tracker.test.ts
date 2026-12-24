@@ -297,6 +297,7 @@ describe("git_probe + SessionTaskTracker end-to-end", () => {
         "session.step.started",
         "session.step.ended",
         "session.idle",
+        "session.execution.succeeded",
         "session.execution.failed",
         "session.execution.interrupted",
       ]);

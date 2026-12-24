@@ -25,6 +25,7 @@ export const SUBSCRIBED_EVENTS: OpenCodeEventType[] = [
   "session.step.started",
   "session.step.ended",
   "session.idle",
+  "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
 ];

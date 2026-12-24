@@ -16,14 +16,14 @@ Turn your real `opencode` CLI coding sessions into a **reproducible benchmark da
 
 ## Connecting the OpenCode v2 CLI Plugin
 
-Add the plugin path to your global `~/.config/opencode/opencode.json` (or a project's `opencode.json`):
+Add the plugin **directory** to your global `~/.config/opencode/opencode.json` (or a project's `opencode.json`). OpenCode v2 skips a `plugins` entry that points at a single file, so point it at the `plugin` folder:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "h:/Projects/bencher/plugin/src/index.ts",
+      "package": "h:/Projects/bencher/plugin",
       "options": {
         "dataDir": "~/.bencher/data"
       }
@@ -31,6 +31,8 @@ Add the plugin path to your global `~/.config/opencode/opencode.json` (or a proj
   ]
 }
 ```
+
+Checked with OpenCode 2.6.7: the plugin loads from that folder, its `options` reach the plugin, and prompts, model, tokens, tool calls and test commands are recorded.
 
 You can also set `BENCHER_DATA_DIR` (defaults to `~/.bencher/data`) and `BENCHER_RUN_KIND=benchmark_replay` when replaying exported benchmark cases with `opencode run`.
 

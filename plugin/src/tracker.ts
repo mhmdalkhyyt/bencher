@@ -315,6 +315,8 @@ export class SessionTaskTracker {
           return;
         }
         case "session.idle":
+        // `opencode run` can exit right after execution succeeds, before session.idle arrives.
+        case "session.execution.succeeded":
           this.finalizeTask(event.data.sessionID, "idle", null);
           return;
         case "session.execution.failed":
