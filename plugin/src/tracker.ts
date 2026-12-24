@@ -2,13 +2,16 @@ import crypto from "node:crypto";
 import { defaultGitProbe, type GitProbe } from "./git_probe.ts";
 import { computeInitialVerdict } from "./heuristics.ts";
 import { appendTaskRecordSafe, resolveDataDir } from "./jsonl_writer.ts";
+import { redactText } from "./redact.ts";
 import { classifyCommand, extractShellCommand, isEditTool, isShellTool } from "./test_detector.ts";
+import { TASK_SCHEMA_VERSION } from "./types.ts";
 import type {
   BencherPluginOptions,
   CheckKind,
   CheckRecord,
   ModelInfo,
   OpenCodeEvent,
+  Redaction,
   PromptHookInput,
   RepoContext,
   RunKind,
@@ -104,6 +107,7 @@ interface ActiveTask {
   pendingTools: Map<string, PendingToolCall>;
   checks: InternalCheck[];
   stepCount: number;
+  costUsd: number | null;
 }
 
 export interface TrackerDeps {
@@ -145,6 +149,7 @@ export class SessionTaskTracker {
   private readonly uuid: () => string;
   private readonly onRecord: (record: TaskRecord) => void;
   private readonly autoRecord: boolean;
+  private readonly redact: boolean;
   private readonly recordingSessions = new Set<string>();
   private readonly handledCommandMessages = new Set<string>();
 
@@ -156,6 +161,7 @@ export class SessionTaskTracker {
       deps.options?.runKind ??
       (envRunKind === "benchmark_replay" ? "benchmark_replay" : "live");
     this.debug = Boolean(deps.options?.debug || process.env.BENCHER_DEBUG === "1");
+    this.redact = deps.options?.redact ?? true;
     const envAuto = process.env.BENCHER_AUTO_RECORD;
     this.autoRecord =
       deps.options?.autoRecord ??
@@ -272,6 +278,7 @@ export class SessionTaskTracker {
       pendingTools: new Map(),
       checks: [],
       stepCount: 0,
+      costUsd: null,
     });
   }
 
@@ -303,7 +310,12 @@ export class SessionTaskTracker {
         case "session.step.ended": {
           const task = this.activeTasks.get(event.data.sessionID);
           const tokens = event.data.tokens;
-          if (!task || !tokens) return;
+          if (!task) return;
+          const cost = event.data.cost;
+          if (typeof cost === "number" && Number.isFinite(cost)) {
+            task.costUsd = (task.costUsd ?? 0) + cost;
+          }
+          if (!tokens) return;
           // One assistant message can span several steps, so key by step, not by message.
           task.stepCount += 1;
           task.tokensByMessage.set(`step-${task.stepCount}`, {
@@ -414,9 +426,19 @@ export class SessionTaskTracker {
     const durationMs = Math.max(0, endedAtMs - task.startedAtMs);
 
     const gitEnd = this.gitProbe.probeEnd(task.cwd, task.repo.base_commit);
-    const checks: CheckRecord[] = task.checks.map((c) => ({
+    const redactions: Redaction[] = [];
+    const clean = (text: string, field: string): string => {
+      if (!this.redact) return text;
+      const result = redactText(text, field);
+      redactions.push(...result.redactions);
+      return result.text;
+    };
+    const prompt = clean(task.prompt, "prompt");
+    const cleanError = errorMessage === null ? null : clean(errorMessage, "error_message");
+
+    const checks: CheckRecord[] = task.checks.map((c, i) => ({
       kind: c.kind,
-      command: c.command,
+      command: clean(c.command, `checks[${i}].command`),
       exit_code: c.exit_code,
       duration_ms: c.duration_ms,
       ran_at: c.ran_at,
@@ -445,10 +467,21 @@ export class SessionTaskTracker {
         reasoning,
         cache_read: cacheRead,
         tokens_per_sec: tps,
+        cost_usd: task.costUsd,
+      };
+    } else if (task.costUsd !== null) {
+      tokenUsage = {
+        input: null,
+        output: null,
+        reasoning: null,
+        cache_read: null,
+        tokens_per_sec: null,
+        cost_usd: task.costUsd,
       };
     }
 
-    const promptSha256 = computePromptSha256(task.prompt);
+    // Hash what is stored, so case_id stays reproducible from the record itself.
+    const promptSha256 = computePromptSha256(prompt);
     const caseId = computeCaseId(
       task.repo.name,
       task.repo.remote_url,
@@ -457,13 +490,13 @@ export class SessionTaskTracker {
     );
 
     const record: TaskRecord = {
-      schema_version: "1.0",
+      schema_version: TASK_SCHEMA_VERSION,
       task_id: task.taskId,
       case_id: caseId,
       source: "opencode-v2",
       run_kind: this.runKind,
       session_id: task.sessionId,
-      prompt: task.prompt,
+      prompt,
       prompt_sha256: promptSha256,
       repo: task.repo,
       model: task.model,
@@ -477,11 +510,12 @@ export class SessionTaskTracker {
       tool_errors_count: task.toolErrorsCount,
       git_end: gitEnd,
       session_status: sessionStatus,
-      error_message: errorMessage,
+      error_message: cleanError,
       last_edit_at: task.lastEditIso,
       checks,
       initial_verdict: verdict,
       verdict_reasons: reasons,
+      redactions,
     };
 
     this.onRecord(record);

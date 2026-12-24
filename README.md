@@ -36,6 +36,14 @@ Checked with OpenCode 2.6.7: the plugin loads from that folder, its `options` re
 
 You can also set `BENCHER_DATA_DIR` (defaults to `~/.bencher/data`) and `BENCHER_RUN_KIND=benchmark_replay` when replaying exported benchmark cases with `opencode run`.
 
+### What a recording holds
+
+Each finished task becomes one line in `tasks.jsonl`. It holds the prompt, the repo, the starting commit, and the model and agent. It also holds the timing, the token counts and cost, the number of turns and tool calls, the code changes (files and lines), any commits, and every test, lint, typecheck or build command with its exit code. `bencher enrich` later adds whether you kept the change: lines that survive on the default branch, and reverts.
+
+**Secrets are removed before anything is written.** This covers API keys (OpenAI, Anthropic, GitHub, AWS, Google, Slack, Stripe), private keys, bearer tokens and JWTs, passwords in URLs, and `KEY=value` style secrets. Each one is replaced with `[REDACTED:<kind>]`, and the record lists what was removed in `redactions`. A record with a non-empty `redactions` list doesn't hold your prompt verbatim, so a replay of it isn't byte-identical. Set the plugin option `"redact": false` to turn this off.
+
+**Records are versioned.** Every line carries `schema_version`, which is currently `1.1` (`1.1` added `tokens.cost_usd` and `redactions`). The Python tools read every older version. A line from a newer bencher is reported by `bencher validate` with a hint to upgrade, and the rest of the file still loads.
+
 ### Start recording with `/b-rec`
 
 Nothing is recorded until you ask for it. In an OpenCode session:

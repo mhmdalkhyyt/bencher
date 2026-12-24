@@ -9,6 +9,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 SchemaVersion = Literal["1.0"]
+# Task records: 1.0 original; 1.1 adds tokens.cost_usd and redactions. Old versions stay readable.
+TaskSchemaVersion = Literal["1.0", "1.1"]
+TASK_SCHEMA_VERSIONS: tuple[str, ...] = ("1.0", "1.1")
 TaskSource = Literal["opencode-v2", "manual", "replay"]
 RunKind = Literal["live", "benchmark_replay"]
 SessionStatus = Literal["idle", "error", "aborted"]
@@ -80,6 +83,7 @@ class TokenUsage(BaseModel):
     reasoning: int | None = Field(default=None, ge=0)
     cache_read: int | None = Field(default=None, ge=0)
     tokens_per_sec: float | None = Field(default=None, ge=0)
+    cost_usd: float | None = Field(default=None, ge=0)
 
 
 class GitEndSignals(BaseModel):
@@ -106,10 +110,20 @@ class CheckRecord(BaseModel):
     after_last_edit: bool
 
 
+class Redaction(BaseModel):
+    """A secret removed from a text field before the record was written."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    field: str
+    kind: str
+    count: int = Field(ge=1)
+
+
 class TaskRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: SchemaVersion = "1.0"
+    schema_version: TaskSchemaVersion = "1.1"
     task_id: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
     source: TaskSource = "opencode-v2"
@@ -134,6 +148,12 @@ class TaskRecord(BaseModel):
     checks: list[CheckRecord] = Field(default_factory=list)
     initial_verdict: Verdict
     verdict_reasons: list[str] = Field(default_factory=list)
+    redactions: list[Redaction] = Field(default_factory=list)
+
+    @property
+    def is_verbatim(self) -> bool:
+        """False when secrets were removed, so the prompt or a command differs from the original."""
+        return not self.redactions
 
 
 class GitPostSessionSignals(BaseModel):

@@ -1,4 +1,6 @@
-export type SchemaVersion = "1.0";
+/** Task records written by this plugin. Readers accept every earlier version too. */
+export type SchemaVersion = "1.0" | "1.1";
+export const TASK_SCHEMA_VERSION = "1.1";
 export type TaskSource = "opencode-v2" | "manual" | "replay";
 export type RunKind = "live" | "benchmark_replay";
 export type SessionStatus = "idle" | "error" | "aborted";
@@ -26,6 +28,15 @@ export interface TokenUsage {
   reasoning: number | null;
   cache_read: number | null;
   tokens_per_sec: number | null;
+  /** Provider-reported cost in USD, summed over the task's steps (schema 1.1+). */
+  cost_usd?: number | null;
+}
+
+/** A secret removed from a text field before the record was written (schema 1.1+). */
+export interface Redaction {
+  field: string;
+  kind: string;
+  count: number;
 }
 
 export interface GitEndSignals {
@@ -74,6 +85,8 @@ export interface TaskRecord {
   checks: CheckRecord[];
   initial_verdict: Verdict;
   verdict_reasons: string[];
+  /** Empty when nothing was removed. Non-empty means the prompt or a command is not verbatim. */
+  redactions?: Redaction[];
 }
 
 export interface BencherPluginOptions {
@@ -81,6 +94,8 @@ export interface BencherPluginOptions {
   runKind?: RunKind;
   workingDir?: string;
   debug?: boolean;
+  /** Remove secrets from prompts, commands and errors before writing (default true). */
+  redact?: boolean;
   /** Record every prompt without /b-rec. Defaults to true only for benchmark_replay runs. */
   autoRecord?: boolean;
 }
@@ -119,6 +134,7 @@ export type OpenCodeEvent =
       data: {
         sessionID: string;
         assistantMessageID?: string;
+        cost?: number;
         tokens?: {
           input?: number;
           output?: number;

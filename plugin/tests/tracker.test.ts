@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { redactText } from "../src/redact.ts";
 import {
   BencherPlugin,
   SessionTaskTracker,
@@ -179,6 +180,7 @@ describe("git_probe + SessionTaskTracker end-to-end", () => {
         data: {
           sessionID: "sess-1",
           assistantMessageID: "msg-asst-1",
+          cost: 0.0125,
           tokens: { input: 1200, output: 300, reasoning: 50, cache: { read: 200, write: 0 } },
         },
       });
@@ -209,7 +211,8 @@ describe("git_probe + SessionTaskTracker end-to-end", () => {
 
       assert.equal(emitted.length, 1);
       const rec = emitted[0]!;
-      assert.equal(rec.schema_version, "1.0");
+      assert.equal(rec.schema_version, "1.1");
+      assert.deepEqual(rec.redactions, []);
       assert.equal(rec.prompt, prompt);
       assert.equal(rec.prompt_sha256, computePromptSha256(prompt));
       assert.equal(rec.repo.base_commit, baseCommit);
@@ -234,6 +237,7 @@ describe("git_probe + SessionTaskTracker end-to-end", () => {
       assert.equal(rec.initial_verdict, "completed");
       assert.equal(rec.tokens?.output, 300);
       assert.equal(rec.tokens?.tokens_per_sec, 70);
+      assert.equal(rec.tokens?.cost_usd, 0.0125);
     } finally {
       fs.rmSync(repoDir, { recursive: true, force: true });
       fs.rmSync(dataDir, { recursive: true, force: true });
@@ -444,6 +448,69 @@ describe("git_probe + SessionTaskTracker end-to-end", () => {
       assert.equal(end.diff_files_count, 1);
       assert.equal(end.diff_insertions, 2);
       assert.deepEqual(end.changed_files, ["new_file.py"]);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("redaction", () => {
+  it("removes common secrets and reports what was removed", () => {
+    const text = [
+      "use key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123",
+      "and OPENAI_API_KEY=sk-proj-ABCDEFGHIJKLMNOPQRSTUV123456",
+      "token ghp_0123456789abcdefghijABCDEFGHIJ012345",
+      "aws AKIAABCDEFGHIJKLMNOP",
+      "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345'",
+      "db postgres://admin:hunter2secret@db.local/app",
+      'config {"password": "correct-horse-battery"}',
+    ].join("\n");
+    const { text: out, redactions } = redactText(text, "prompt");
+    for (const secret of [
+      "sk-ant-api03",
+      "sk-proj-ABCDEF",
+      "ghp_0123",
+      "AKIAABCDEFGHIJKLMNOP",
+      "abcdefghijklmnopqrstuvwxyz012345",
+      "hunter2secret",
+      "correct-horse-battery",
+    ]) {
+      assert.ok(!out.includes(secret), `${secret} should be removed: ${out}`);
+    }
+    assert.match(out, /postgres:\/\/admin:\[REDACTED:url_credentials\]@db\.local/);
+    assert.match(out, /Bearer \[REDACTED:bearer_token\]/);
+    assert.ok(redactions.every((r) => r.field === "prompt" && r.count >= 1));
+    assert.ok(redactions.length >= 6);
+  });
+
+  it("leaves ordinary text alone", () => {
+    const text = "Add a --json flag to stats; token counting lives in tokens.py; run uv run pytest";
+    assert.deepEqual(redactText(text, "prompt"), { text, redactions: [] });
+  });
+
+  it("redacts the stored prompt and commands and marks the record", () => {
+    const { repoDir } = initTempGitRepo();
+    try {
+      const emitted: TaskRecord[] = [];
+      const tracker = new SessionTaskTracker({
+        cwd: repoDir,
+        options: { autoRecord: true },
+        onRecord: (rec) => emitted.push(rec),
+      });
+      tracker.handlePrompt({ sessionID: "s", prompt: { text: "deploy with API_KEY=abcd1234efgh5678" } });
+      tracker.handleToolBefore(toolCall("s", "t", "shell", { command: "TOKEN=zzzzyyyyxxxx npm test" }));
+      tracker.handleToolAfter(
+        toolDone("s", "t", "shell", { command: "TOKEN=zzzzyyyyxxxx npm test" }, { output: { exitCode: 0 } }),
+      );
+      tracker.handleEvent({ type: "session.idle", data: { sessionID: "s" } });
+      const rec = emitted[0]!;
+      assert.equal(rec.prompt, "deploy with API_KEY=[REDACTED:secret_assignment]");
+      assert.equal(rec.prompt_sha256, computePromptSha256(rec.prompt));
+      assert.equal(rec.checks[0]!.command, "TOKEN=[REDACTED:secret_assignment] npm test");
+      assert.deepEqual(
+        rec.redactions?.map((r) => r.field),
+        ["prompt", "checks[0].command"],
+      );
     } finally {
       fs.rmSync(repoDir, { recursive: true, force: true });
     }

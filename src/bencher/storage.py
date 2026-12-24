@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,6 +67,23 @@ def append_enrichment(record: EnrichmentRecord, data_dir: Path | None = None) ->
     return target
 
 
+KNOWN_SCHEMA_VERSIONS = ("1.0", "1.1")
+
+
+def _version_hint(raw_line: str) -> str | None:
+    """Explain a failure caused by a record from a newer bencher instead of a raw error."""
+    try:
+        version = json.loads(raw_line).get("schema_version")
+    except (ValueError, AttributeError):
+        return None
+    if isinstance(version, str) and version not in KNOWN_SCHEMA_VERSIONS:
+        return (
+            f"schema_version {version} is newer than this bencher understands "
+            f"({', '.join(KNOWN_SCHEMA_VERSIONS)}); upgrade bencher to read it"
+        )
+    return None
+
+
 def load_jsonl(path: Path, model_cls: type[T]) -> tuple[list[T], list[ParseError]]:
     """Stream a JSONL file into validated models, collecting line-level errors without aborting."""
     if not path.exists():
@@ -81,7 +99,13 @@ def load_jsonl(path: Path, model_cls: type[T]) -> tuple[list[T], list[ParseError
             try:
                 records.append(model_cls.model_validate_json(stripped))
             except ValidationError as exc:
-                errors.append(ParseError(path=path, line_number=line_number, message=str(exc)))
+                errors.append(
+                    ParseError(
+                        path=path,
+                        line_number=line_number,
+                        message=_version_hint(stripped) or str(exc),
+                    )
+                )
     return records, errors
 
 
