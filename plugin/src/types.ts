@@ -85,77 +85,149 @@ export interface BencherPluginOptions {
   autoRecord?: boolean;
 }
 
-export interface OpenCodeEvent {
-  type: string;
-  properties?: Record<string, unknown>;
-  payload?: Record<string, unknown>;
+// ---------------------------------------------------------------------------------------------
+// Minimal structural mirrors of the OpenCode v2 server-plugin API (`@opencode/plugin` 2.6.x).
+// Only the fields bencher reads are declared, so the plugin needs no runtime dependency on
+// `@opencode/plugin` and keeps working if the host adds fields.
+// ---------------------------------------------------------------------------------------------
+
+export interface Registration {
+  dispose: () => Promise<void>;
 }
 
+/** `ctx.session.hook("prompt", ...)` input (SessionPrompt). Runs once per admitted user prompt. */
+export interface PromptHookInput {
+  readonly sessionID: string;
+  readonly messageID?: string;
+  prompt: { text: string; [key: string]: unknown };
+}
+
+export interface ModelRef {
+  readonly id?: string;
+  readonly providerID?: string;
+  readonly variant?: string;
+}
+
+/** Bus events from `ctx.event.subscribe(...)`. All carry their payload under `data`. */
+export type OpenCodeEvent =
+  | {
+      type: "session.step.started";
+      data: { sessionID: string; assistantMessageID?: string; agent?: string; model?: ModelRef };
+    }
+  | {
+      type: "session.step.ended";
+      data: {
+        sessionID: string;
+        assistantMessageID?: string;
+        tokens?: {
+          input?: number;
+          output?: number;
+          reasoning?: number;
+          cache?: { read?: number; write?: number };
+        };
+      };
+    }
+  | { type: "session.idle"; data: { sessionID: string } }
+  | {
+      type: "session.execution.failed";
+      data: { sessionID: string; error?: { type?: string; message?: string } };
+    }
+  | { type: "session.execution.interrupted"; data: { sessionID: string; reason?: string } };
+
+export type OpenCodeEventType = OpenCodeEvent["type"];
+
+/** `ctx.tool.hook("execute.before", ...)` input. */
 export interface ToolBeforeInput {
-  tool: string;
-  sessionID?: string;
-  sessionId?: string;
-  callID?: string;
-  callId?: string;
-  args?: Record<string, unknown>;
+  readonly tool: string;
+  readonly sessionID: string;
+  readonly id: string;
+  readonly messageID?: string;
+  readonly agent?: string;
+  readonly input: unknown;
 }
 
-export interface ToolAfterInput {
-  tool: string;
-  sessionID?: string;
-  sessionId?: string;
-  callID?: string;
-  callId?: string;
-  args?: Record<string, unknown>;
-  exitCode?: number;
-  error?: unknown;
+/** Tool result. The `shell` tool reports `output.exitCode` (null while running or on a signal). */
+export interface ToolResult {
+  readonly output?: unknown;
+  readonly content?: unknown;
+  readonly metadata?: Record<string, unknown>;
 }
 
-export interface ToolAfterOutput {
-  title?: string;
-  output?: string;
-  metadata?: Record<string, unknown>;
-  exitCode?: number;
-  error?: unknown;
-}
-
-export interface OpenCodePluginContext {
-  directory?: string;
-  worktree?: string;
-  options?: BencherPluginOptions;
-  event?: {
-    subscribe?: (handler: (args: { event: OpenCodeEvent }) => Promise<void> | void) => void;
-  };
-  command?: {
-    transform?: (fn: (editor: CommandEditor) => void) => Promise<void> | void;
-  };
-  session?: {
-    synthetic?: (input: { sessionID: string; text: string }) => Promise<unknown> | unknown;
-    prompt?: (input: {
-      sessionID: string;
-      prompt: CommandPromptInput;
-      delivery?: "steer" | "queue";
-    }) => Promise<unknown> | unknown;
-  };
-}
+/** `ctx.tool.hook("execute.after", ...)` input. */
+export type ToolAfterInput = {
+  readonly tool: string;
+  readonly sessionID: string;
+  readonly id: string;
+  readonly messageID?: string;
+  readonly agent?: string;
+  readonly input: unknown;
+} & (
+  | { readonly status: "completed"; readonly result: ToolResult }
+  | { readonly status: "error"; readonly error: { message?: string } }
+);
 
 export interface CommandPromptInput {
-  text?: string;
+  text: string;
   [key: string]: unknown;
 }
 
 export interface CommandInvocation {
-  sessionID: string;
-  prompt?: CommandPromptInput;
-  delivery?: "steer" | "queue";
+  readonly sessionID: string;
+  readonly prompt: CommandPromptInput;
+  readonly delivery: "steer" | "queue";
 }
 
 export interface CommandDefinition {
-  name: string;
-  description?: string;
-  execute: (input: CommandInvocation) => Promise<void>;
+  readonly name: string;
+  readonly description?: string;
+  readonly execute: (input: CommandInvocation) => Promise<void>;
 }
 
 export interface CommandEditor {
-  add: (definition: CommandDefinition) => void;
+  add(definition: CommandDefinition): void;
+}
+
+/** The subset of the OpenCode v2 plugin `Context` that bencher uses. */
+export interface OpenCodePluginContext {
+  readonly location?: { readonly directory?: string };
+  readonly options?: BencherPluginOptions;
+  readonly event?: {
+    subscribe: (options?: {
+      types?: OpenCodeEventType[];
+      signal?: AbortSignal;
+    }) => AsyncIterable<OpenCodeEvent>;
+  };
+  readonly session?: {
+    hook?: (
+      name: "prompt",
+      callback: (input: PromptHookInput) => Promise<void> | void,
+    ) => Promise<Registration>;
+    synthetic?: (input: {
+      sessionID: string;
+      text: string;
+      description?: string;
+      resume?: boolean;
+    }) => Promise<unknown>;
+    prompt?: (input: {
+      sessionID: string;
+      text: string;
+      delivery?: "steer" | "queue";
+      [key: string]: unknown;
+    }) => Promise<unknown>;
+  };
+  readonly tool?: {
+    hook?: {
+      (
+        name: "execute.before",
+        callback: (input: ToolBeforeInput) => Promise<void> | void,
+      ): Promise<Registration>;
+      (
+        name: "execute.after",
+        callback: (input: ToolAfterInput) => Promise<void> | void,
+      ): Promise<Registration>;
+    };
+  };
+  readonly command?: {
+    transform?: (callback: (editor: CommandEditor) => void) => Promise<Registration>;
+  };
 }
