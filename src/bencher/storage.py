@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,12 +10,13 @@ from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from bencher.models import EnrichmentRecord, TaskRecord
+from bencher.models import EnrichmentRecord, HiddenTestSpec, TaskRecord
 
 T = TypeVar("T", bound=BaseModel)
 
 TASKS_FILENAME = "tasks.jsonl"
 ENRICHMENTS_FILENAME = "enrichments.jsonl"
+HIDDEN_TESTS_FILENAME = "hidden_tests.jsonl"
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,10 @@ def enrichments_path(data_dir: Path | None = None) -> Path:
     return (data_dir or default_data_dir()) / ENRICHMENTS_FILENAME
 
 
+def hidden_tests_path(data_dir: Path | None = None) -> Path:
+    return (data_dir or default_data_dir()) / HIDDEN_TESTS_FILENAME
+
+
 def append_record(path: Path, record: BaseModel) -> None:
     """Append a single validated record as one UTF-8 JSON line without mutating prior lines."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,6 +67,23 @@ def append_enrichment(record: EnrichmentRecord, data_dir: Path | None = None) ->
     return target
 
 
+KNOWN_SCHEMA_VERSIONS = ("1.0", "1.1")
+
+
+def _version_hint(raw_line: str) -> str | None:
+    """Explain a failure caused by a record from a newer bencher instead of a raw error."""
+    try:
+        version = json.loads(raw_line).get("schema_version")
+    except (ValueError, AttributeError):
+        return None
+    if isinstance(version, str) and version not in KNOWN_SCHEMA_VERSIONS:
+        return (
+            f"schema_version {version} is newer than this bencher understands "
+            f"({', '.join(KNOWN_SCHEMA_VERSIONS)}); upgrade bencher to read it"
+        )
+    return None
+
+
 def load_jsonl(path: Path, model_cls: type[T]) -> tuple[list[T], list[ParseError]]:
     """Stream a JSONL file into validated models, collecting line-level errors without aborting."""
     if not path.exists():
@@ -76,7 +99,13 @@ def load_jsonl(path: Path, model_cls: type[T]) -> tuple[list[T], list[ParseError
             try:
                 records.append(model_cls.model_validate_json(stripped))
             except ValidationError as exc:
-                errors.append(ParseError(path=path, line_number=line_number, message=str(exc)))
+                errors.append(
+                    ParseError(
+                        path=path,
+                        line_number=line_number,
+                        message=_version_hint(stripped) or str(exc),
+                    )
+                )
     return records, errors
 
 
@@ -88,3 +117,15 @@ def load_enrichments(
     data_dir: Path | None = None,
 ) -> tuple[list[EnrichmentRecord], list[ParseError]]:
     return load_jsonl(enrichments_path(data_dir), EnrichmentRecord)
+
+
+def append_hidden_test_spec(record: HiddenTestSpec, data_dir: Path | None = None) -> Path:
+    target = hidden_tests_path(data_dir)
+    append_record(target, record)
+    return target
+
+
+def load_hidden_test_specs(
+    data_dir: Path | None = None,
+) -> tuple[list[HiddenTestSpec], list[ParseError]]:
+    return load_jsonl(hidden_tests_path(data_dir), HiddenTestSpec)

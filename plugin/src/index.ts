@@ -1,99 +1,155 @@
-import { SessionTaskTracker } from "./tracker.ts";
+import { REC_COMMAND, SessionTaskTracker } from "./tracker.ts";
 import type {
   BencherPluginOptions,
-  OpenCodeEvent,
+  OpenCodeEventType,
   OpenCodePluginContext,
-  ToolAfterInput,
-  ToolAfterOutput,
-  ToolBeforeInput,
+  Registration,
 } from "./types.ts";
 
-export { SessionTaskTracker, computeCaseId, computePromptSha256 } from "./tracker.ts";
+export {
+  REC_COMMAND,
+  SessionTaskTracker,
+  computeCaseId,
+  computePromptSha256,
+  isRecCommandText,
+  parseRecCommand,
+} from "./tracker.ts";
 export { computeInitialVerdict } from "./heuristics.ts";
 export { defaultGitProbe, probeGitEnd, probeGitStart } from "./git_probe.ts";
 export { appendTaskRecordSafe, resolveDataDir } from "./jsonl_writer.ts";
 export { classifyCommand, extractShellCommand, isEditTool, isShellTool } from "./test_detector.ts";
 export type * from "./types.ts";
 
-export interface BencherPluginHooks {
-  event: (args: { event: OpenCodeEvent }) => Promise<void>;
-  "chat.message": (input: Record<string, unknown>, output?: Record<string, unknown>) => Promise<void>;
-  "tool.execute.before": (input: ToolBeforeInput, output?: Record<string, unknown>) => Promise<void>;
-  "tool.execute.after": (input: ToolAfterInput, output?: ToolAfterOutput) => Promise<void>;
-  tool: {
-    hooks: {
-      "execute.before": (input: ToolBeforeInput, output?: Record<string, unknown>) => Promise<void>;
-      "execute.after": (input: ToolAfterInput, output?: ToolAfterOutput) => Promise<void>;
-    };
-  };
-}
+/** Events bencher listens to. Everything else is filtered out by the host. */
+export const SUBSCRIBED_EVENTS: OpenCodeEventType[] = [
+  "session.step.started",
+  "session.step.ended",
+  "session.idle",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+];
+
+export type Cleanup = () => Promise<void>;
 
 export interface BencherPluginDefinition {
-  id: string;
-  setup: (ctx: OpenCodePluginContext) => Promise<BencherPluginHooks>;
+  readonly id: string;
+  readonly setup: (ctx: OpenCodePluginContext) => Promise<Cleanup>;
 }
 
-export function createBencherHooks(
+/**
+ * Wire the tracker into an OpenCode v2 plugin context. Every registration is optional and
+ * guarded, so a host that lacks one domain still records what it can (fail-open).
+ * Returns a cleanup that disposes registrations, stops the event loop and flushes tasks.
+ */
+export async function setupBencher(
   ctx: OpenCodePluginContext,
   options?: BencherPluginOptions,
-): BencherPluginHooks {
-  const mergedOptions: BencherPluginOptions = {
-    ...ctx.options,
-    ...options,
-  };
-  const cwd = ctx.worktree || ctx.directory || mergedOptions.workingDir || process.cwd();
+): Promise<Cleanup> {
+  const mergedOptions: BencherPluginOptions = { ...ctx.options, ...options };
+  const debug = Boolean(mergedOptions.debug);
+  const cwd = mergedOptions.workingDir || ctx.location?.directory || process.cwd();
   const tracker = new SessionTaskTracker({ cwd, options: mergedOptions });
+  const registrations: Registration[] = [];
+  const abort = new AbortController();
 
-  // Flush any in-flight task cleanly if the OpenCode CLI exits before session.idle.
+  const guard = async (label: string, register: () => Promise<Registration> | undefined) => {
+    try {
+      const registration = await register();
+      if (registration) registrations.push(registration);
+    } catch (err) {
+      if (debug) console.error(`[bencher] ${label} registration failed:`, err);
+    }
+  };
+
+  await guard("prompt hook", () =>
+    ctx.session?.hook?.("prompt", (input) => tracker.handlePrompt(input)),
+  );
+  await guard("tool before hook", () =>
+    ctx.tool?.hook?.("execute.before", (input) => tracker.handleToolBefore(input)),
+  );
+  await guard("tool after hook", () =>
+    ctx.tool?.hook?.("execute.after", (input) => tracker.handleToolAfter(input)),
+  );
+  await guard("/b-rec command", () => registerRecCommand(ctx, tracker, debug));
+
+  const subscribe = ctx.event?.subscribe;
+  const eventLoop =
+    typeof subscribe === "function"
+      ? (async () => {
+          try {
+            for await (const event of subscribe.call(ctx.event, {
+              types: SUBSCRIBED_EVENTS,
+              signal: abort.signal,
+            })) {
+              tracker.handleEvent(event);
+            }
+          } catch (err) {
+            if (debug && !abort.signal.aborted) console.error("[bencher] event loop error:", err);
+          }
+        })()
+      : Promise.resolve();
+
+  // `opencode run` can exit before the session reports idle: save what is in flight.
   const flushOnExit = () => {
     tracker.flushAll("aborted");
   };
   process.once("beforeExit", flushOnExit);
-  process.once("SIGINT", flushOnExit);
-  process.once("SIGTERM", flushOnExit);
 
-  const onEvent = async ({ event }: { event: OpenCodeEvent }): Promise<void> => {
-    tracker.handleEvent(event);
-  };
-
-  if (ctx.event?.subscribe) {
-    ctx.event.subscribe(onEvent);
-  }
-
-  const beforeTool = async (input: ToolBeforeInput): Promise<void> => {
-    tracker.handleToolBefore(input);
-  };
-
-  const afterTool = async (input: ToolAfterInput, output?: ToolAfterOutput): Promise<void> => {
-    tracker.handleToolAfter(input, output);
-  };
-
-  return {
-    event: onEvent,
-    "chat.message": async (input, output) => {
-      tracker.handleChatMessage(input, output);
-    },
-    "tool.execute.before": beforeTool,
-    "tool.execute.after": afterTool,
-    tool: {
-      hooks: {
-        "execute.before": beforeTool,
-        "execute.after": afterTool,
-      },
-    },
+  return async () => {
+    abort.abort();
+    process.off("beforeExit", flushOnExit);
+    await Promise.allSettled(registrations.map((r) => r.dispose()));
+    await Promise.race([eventLoop, new Promise((resolve) => setTimeout(resolve, 1000))]);
+    tracker.flushAll("aborted");
   };
 }
 
 /**
- * OpenCode v2 plugin definition.
- * Compatible with OpenCode v2's `{ id, setup(ctx) }` plugin contract (`@opencode/plugin`)
- * for both interactive `opencode` CLI sessions and single-shot `opencode run` commands.
+ * Register `/b-rec` with the command transform. Without `ctx.command.transform`, recording
+ * can still be started by typing `/b-rec` as a message (the tracker's fallback detection).
+ */
+export function registerRecCommand(
+  ctx: OpenCodePluginContext,
+  tracker: SessionTaskTracker,
+  debug = false,
+): Promise<Registration> | undefined {
+  const transform = ctx.command?.transform;
+  if (typeof transform !== "function") return undefined;
+  return transform.call(ctx.command, (editor) => {
+    editor.add({
+      name: REC_COMMAND,
+      description: "bencher: record tasks in this session (/b-rec, /b-rec stop, /b-rec status)",
+      execute: async ({ sessionID, prompt, delivery }) => {
+        try {
+          const result = tracker.handleRecCommand(sessionID, prompt?.text ?? "");
+          let message = result.message;
+          if (result.taskText) {
+            if (typeof ctx.session?.prompt === "function") {
+              await ctx.session.prompt({ ...prompt, sessionID, text: result.taskText, delivery });
+            } else {
+              message += " Send the task as a normal message to record it.";
+            }
+          }
+          if (typeof ctx.session?.synthetic === "function") {
+            // resume: false so the note never wakes the model.
+            await ctx.session.synthetic({ sessionID, text: message, resume: false });
+          }
+        } catch (err) {
+          if (debug) console.error("[bencher] /b-rec error:", err);
+        }
+      },
+    });
+  });
+}
+
+/**
+ * OpenCode v2 server plugin (`Plugin.define({ id, setup })` shape from `@opencode/plugin`).
+ * Works for interactive `opencode` sessions and one-shot `opencode run` commands.
  */
 export const BencherPlugin: BencherPluginDefinition = {
   id: "bencher",
-  setup: async (ctx: OpenCodePluginContext): Promise<BencherPluginHooks> => {
-    return createBencherHooks(ctx);
-  },
+  setup: (ctx) => setupBencher(ctx),
 };
 
 export default BencherPlugin;

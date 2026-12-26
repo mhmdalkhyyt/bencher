@@ -32,7 +32,11 @@
   "properties": {
     "schema_version": {
       "type": "string",
-      "const": "1.0"
+      "enum": [
+        "1.0",
+        "1.1"
+      ],
+      "description": "1.0: original format. 1.1: adds tokens.cost_usd and redactions. Readers accept all listed versions."
     },
     "task_id": {
       "type": "string",
@@ -45,11 +49,18 @@
     },
     "source": {
       "type": "string",
-      "enum": ["opencode-v2", "manual", "replay"]
+      "enum": [
+        "opencode-v2",
+        "manual",
+        "replay"
+      ]
     },
     "run_kind": {
       "type": "string",
-      "enum": ["live", "benchmark_replay"]
+      "enum": [
+        "live",
+        "benchmark_replay"
+      ]
     },
     "session_id": {
       "type": "string",
@@ -66,14 +77,41 @@
     "repo": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "root", "remote_url", "branch", "base_commit", "base_dirty"],
+      "required": [
+        "name",
+        "root",
+        "remote_url",
+        "branch",
+        "base_commit",
+        "base_dirty"
+      ],
       "properties": {
-        "name": { "type": "string" },
-        "root": { "type": ["string", "null"] },
-        "remote_url": { "type": ["string", "null"] },
-        "branch": { "type": ["string", "null"] },
+        "name": {
+          "type": "string"
+        },
+        "root": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "base_commit": {
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "description": "Exact git HEAD commit SHA before the prompt ran."
         },
         "base_dirty": {
@@ -85,11 +123,30 @@
     "model": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["provider_id", "model_id", "agent"],
+      "required": [
+        "provider_id",
+        "model_id",
+        "agent"
+      ],
       "properties": {
-        "provider_id": { "type": ["string", "null"] },
-        "model_id": { "type": ["string", "null"] },
-        "agent": { "type": ["string", "null"] }
+        "provider_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "started_at": {
@@ -109,15 +166,61 @@
       "minimum": 0
     },
     "tokens": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "additionalProperties": false,
-      "required": ["input", "output", "reasoning", "cache_read", "tokens_per_sec"],
+      "required": [
+        "input",
+        "output",
+        "reasoning",
+        "cache_read",
+        "tokens_per_sec"
+      ],
       "properties": {
-        "input": { "type": ["integer", "null"], "minimum": 0 },
-        "output": { "type": ["integer", "null"], "minimum": 0 },
-        "reasoning": { "type": ["integer", "null"], "minimum": 0 },
-        "cache_read": { "type": ["integer", "null"], "minimum": 0 },
-        "tokens_per_sec": { "type": ["number", "null"], "minimum": 0 }
+        "input": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "output": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "reasoning": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cache_read": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "tokens_per_sec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
       }
     },
     "turns_count": {
@@ -146,31 +249,64 @@
         "changed_files"
       ],
       "properties": {
-        "head_commit": { "type": ["string", "null"] },
+        "head_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "commits_created": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": {
+            "type": "string"
+          }
         },
-        "working_tree_dirty": { "type": "boolean" },
-        "diff_files_count": { "type": "integer", "minimum": 0 },
-        "diff_insertions": { "type": "integer", "minimum": 0 },
-        "diff_deletions": { "type": "integer", "minimum": 0 },
-        "diff_total_lines": { "type": "integer", "minimum": 0 },
+        "working_tree_dirty": {
+          "type": "boolean"
+        },
+        "diff_files_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "diff_insertions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "diff_deletions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "diff_total_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
         "changed_files": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
     "session_status": {
       "type": "string",
-      "enum": ["idle", "error", "aborted"]
+      "enum": [
+        "idle",
+        "error",
+        "aborted"
+      ]
     },
     "error_message": {
-      "type": ["string", "null"]
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "last_edit_at": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "format": "date-time"
     },
     "checks": {
@@ -178,27 +314,91 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["kind", "command", "exit_code", "duration_ms", "ran_at", "after_last_edit"],
+        "required": [
+          "kind",
+          "command",
+          "exit_code",
+          "duration_ms",
+          "ran_at",
+          "after_last_edit"
+        ],
         "properties": {
           "kind": {
             "type": "string",
-            "enum": ["test", "lint", "typecheck", "build", "other"]
+            "enum": [
+              "test",
+              "lint",
+              "typecheck",
+              "build",
+              "other"
+            ]
           },
-          "command": { "type": "string" },
-          "exit_code": { "type": ["integer", "null"] },
-          "duration_ms": { "type": ["integer", "null"], "minimum": 0 },
-          "ran_at": { "type": "string", "format": "date-time" },
-          "after_last_edit": { "type": "boolean" }
+          "command": {
+            "type": "string"
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "ran_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "after_last_edit": {
+            "type": "boolean"
+          }
         }
       }
     },
     "initial_verdict": {
       "type": "string",
-      "enum": ["completed", "likely_completed", "partial", "failed", "no_op"]
+      "enum": [
+        "completed",
+        "likely_completed",
+        "partial",
+        "failed",
+        "no_op"
+      ]
     },
     "verdict_reasons": {
       "type": "array",
-      "items": { "type": "string" }
+      "items": {
+        "type": "string"
+      }
+    },
+    "redactions": {
+      "type": "array",
+      "description": "Secrets removed before writing. Non-empty means a text field is not verbatim.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "field",
+          "kind",
+          "count"
+        ],
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
     }
   }
 }

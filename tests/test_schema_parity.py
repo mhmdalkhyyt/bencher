@@ -40,17 +40,15 @@ import path from "node:path";
 
 const repoDir = {str(repo)!r};
 const dataDir = {str(data_dir)!r};
-const tracker = new SessionTaskTracker({{ cwd: repoDir, options: {{ dataDir }} }});
-tracker.handleChatMessage(
-  {{ sessionID: "parity-1", model: {{ providerID: "ollama", modelID: "qwen2.5-coder:32b" }}, agent: "build" }},
-  {{ parts: [{{ type: "text", text: "Add greeting helper" }}] }},
-);
-tracker.handleToolBefore({{ sessionID: "parity-1", callID: "e1", tool: "edit" }});
+const tracker = new SessionTaskTracker({{ cwd: repoDir, options: {{ dataDir, autoRecord: true }} }});
+tracker.handlePrompt({{ sessionID: "parity-1", messageID: "u1", prompt: {{ text: "Add greeting helper" }} }});
+tracker.handleEvent({{ type: "session.step.started", data: {{ sessionID: "parity-1", assistantMessageID: "a1", agent: "build", model: {{ providerID: "ollama", id: "qwen2.5-coder:32b" }} }} }});
+tracker.handleToolBefore({{ sessionID: "parity-1", id: "e1", tool: "edit", input: {{}} }});
 fs.appendFileSync(path.join(repoDir, "main.py"), "def greet(): return 'hello'\\n", "utf8");
-tracker.handleToolAfter({{ sessionID: "parity-1", callID: "e1", tool: "edit" }});
-tracker.handleToolBefore({{ sessionID: "parity-1", callID: "t1", tool: "bash", args: {{ command: "pytest" }} }});
-tracker.handleToolAfter({{ sessionID: "parity-1", callID: "t1", tool: "bash", args: {{ command: "pytest" }} }}, {{ metadata: {{ exitCode: 0 }} }});
-tracker.handleEvent({{ type: "session.idle", properties: {{ sessionID: "parity-1" }} }});
+tracker.handleToolAfter({{ sessionID: "parity-1", id: "e1", tool: "edit", input: {{}}, status: "completed", result: {{}} }});
+tracker.handleToolBefore({{ sessionID: "parity-1", id: "t1", tool: "shell", input: {{ command: "pytest" }} }});
+tracker.handleToolAfter({{ sessionID: "parity-1", id: "t1", tool: "shell", input: {{ command: "pytest" }}, status: "completed", result: {{ output: {{ exitCode: 0 }} }} }});
+tracker.handleEvent({{ type: "session.idle", data: {{ sessionID: "parity-1" }} }});
 """
     subprocess.run(
         ["node", "--experimental-strip-types", "--input-type=module", "-e", script],

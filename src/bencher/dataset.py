@@ -29,6 +29,24 @@ class BenchmarkCase(BaseModel):
     reference_checks: list[str] = Field(default_factory=list)
     observed_models: list[str] = Field(default_factory=list)
     source_task_id: str
+    accepted_commit: str | None = None
+
+
+def derive_accepted_commit(
+    task: TaskRecord,
+    enrichment: EnrichmentRecord | None = None,
+) -> str | None:
+    """Return the newest commit of the task's kept work, or None when nothing was committed.
+
+    `commits_after_session` comes from `git rev-list` (newest first), and `commits_created`
+    is recorded oldest first by the plugin. Ancestry against `base_commit` is verified later,
+    with git, by `bencher case check` and `bencher dataset mine-tests`.
+    """
+    if enrichment and enrichment.git_post_session.commits_after_session:
+        return enrichment.git_post_session.commits_after_session[0]
+    if task.git_end.commits_created:
+        return task.git_end.commits_created[-1]
+    return None
 
 
 def build_benchmark_cases(
@@ -56,6 +74,7 @@ def build_benchmark_cases(
             continue
 
         existing = cases_by_id.get(task.case_id)
+        accepted = derive_accepted_commit(task, latest_enrich.get(task.task_id))
         check_commands = [c.command for c in task.checks if c.command]
         model_name = task.model.display_name
 
@@ -73,18 +92,31 @@ def build_benchmark_cases(
                 reference_checks=sorted(set(check_commands)),
                 observed_models=[model_name],
                 source_task_id=task.task_id,
+                accepted_commit=accepted,
             )
         else:
             merged_checks = sorted(set(existing.reference_checks) | set(check_commands))
             merged_models = sorted(set(existing.observed_models) | {model_name})
-            cases_by_id[task.case_id] = existing.model_copy(
-                update={
-                    "reference_checks": merged_checks,
-                    "observed_models": merged_models,
-                }
-            )
+            update: dict[str, object] = {
+                "reference_checks": merged_checks,
+                "observed_models": merged_models,
+            }
+            if existing.accepted_commit is None and accepted is not None:
+                update["accepted_commit"] = accepted
+                update["source_task_id"] = task.task_id
+            cases_by_id[task.case_id] = existing.model_copy(update=update)
 
     return list(cases_by_id.values())
+
+
+def load_benchmark_cases(path: Path) -> list[BenchmarkCase]:
+    """Load exported benchmark cases, raising on the first invalid line."""
+    cases: list[BenchmarkCase] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            if raw_line.strip():
+                cases.append(BenchmarkCase.model_validate_json(raw_line))
+    return cases
 
 
 def export_benchmark_dataset(

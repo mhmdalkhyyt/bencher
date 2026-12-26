@@ -2,20 +2,23 @@ import crypto from "node:crypto";
 import { defaultGitProbe, type GitProbe } from "./git_probe.ts";
 import { computeInitialVerdict } from "./heuristics.ts";
 import { appendTaskRecordSafe, resolveDataDir } from "./jsonl_writer.ts";
+import { redactText } from "./redact.ts";
 import { classifyCommand, extractShellCommand, isEditTool, isShellTool } from "./test_detector.ts";
+import { TASK_SCHEMA_VERSION } from "./types.ts";
 import type {
   BencherPluginOptions,
   CheckKind,
   CheckRecord,
   ModelInfo,
   OpenCodeEvent,
+  Redaction,
+  PromptHookInput,
   RepoContext,
   RunKind,
   SessionStatus,
   TaskRecord,
   TokenUsage,
   ToolAfterInput,
-  ToolAfterOutput,
   ToolBeforeInput,
 } from "./types.ts";
 
@@ -33,6 +36,40 @@ export function computeCaseId(
   const commitKey = (baseCommit || "").trim();
   const payload = `${repoKey}\n${commitKey}\n${promptSha256}`;
   return crypto.createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 16);
+}
+
+export const REC_COMMAND = "b-rec";
+
+export type RecCommand =
+  | { action: "start"; taskText: string | null }
+  | { action: "stop" }
+  | { action: "status" };
+
+/**
+ * Parse `/b-rec` arguments. Accepts the bare argument string ("stop") or the full text
+ * ("/b-rec stop"). Anything that isn't stop/status/start is task text for a start.
+ */
+export function parseRecCommand(text: string): RecCommand {
+  let rest = text.trim();
+  const prefix = new RegExp(`^/?${REC_COMMAND}(?=\\s|$)`, "i");
+  rest = rest.replace(prefix, "").trim();
+  const word = rest.toLowerCase();
+  if (word === "stop" || word === "off") return { action: "stop" };
+  if (word === "status") return { action: "status" };
+  if (word === "" || word === "start" || word === "on") return { action: "start", taskText: null };
+  return { action: "start", taskText: rest };
+}
+
+/** True when a user prompt is the /b-rec command typed as plain text. */
+export function isRecCommandText(text: string): boolean {
+  return new RegExp(`^\\s*/${REC_COMMAND}(?=\\s|$)`, "i").test(text);
+}
+
+export interface RecCommandResult {
+  recording: boolean;
+  message: string;
+  /** Task text to submit as a recorded prompt (for `/b-rec <task text>`). */
+  taskText: string | null;
 }
 
 interface PendingToolCall {
@@ -69,6 +106,8 @@ interface ActiveTask {
   lastEditIso: string | null;
   pendingTools: Map<string, PendingToolCall>;
   checks: InternalCheck[];
+  stepCount: number;
+  costUsd: number | null;
 }
 
 export interface TrackerDeps {
@@ -86,61 +125,17 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function pickString(obj: Record<string, unknown> | null, ...keys: string[]): string | null {
-  if (!obj) return null;
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === "string" && val.length > 0) return val;
+/** Exit code of a finished shell call, or null while it runs in the background or on a signal. */
+function shellExitCode(input: ToolAfterInput): number | null {
+  if (input.status !== "completed") return null;
+  const output = asRecord(input.result.output);
+  const metadata = asRecord(input.result.metadata);
+  if (output && typeof output.shellID === "string") return null;
+  if (metadata && (metadata.status === "running" || typeof metadata.shellID === "string")) {
+    return null;
   }
-  return null;
-}
-
-function pickNumber(obj: Record<string, unknown> | null, ...keys: string[]): number | null {
-  if (!obj) return null;
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === "number" && Number.isFinite(val)) return val;
-  }
-  return null;
-}
-
-function extractPromptText(payload: Record<string, unknown>): string | null {
-  const direct = pickString(payload, "prompt", "text", "content");
-  if (direct) return direct;
-
-  const info = asRecord(payload.info);
-  const infoText = pickString(info, "prompt", "text", "content");
-  if (infoText) return infoText;
-
-  const parts = Array.isArray(payload.parts)
-    ? payload.parts
-    : Array.isArray(info?.parts)
-      ? info.parts
-      : null;
-  if (parts) {
-    const texts: string[] = [];
-    for (const part of parts) {
-      const p = asRecord(part);
-      if (!p) continue;
-      if (p.type === "text" || p.type === undefined) {
-        const t = pickString(p, "text", "content");
-        if (t) texts.push(t);
-      }
-    }
-    if (texts.length > 0) return texts.join("\n");
-  }
-  return null;
-}
-
-function extractExitCode(input: ToolAfterInput, output?: ToolAfterOutput): number | null {
-  const meta = asRecord(output?.metadata);
-  const explicit =
-    pickNumber(meta, "exitCode", "exit_code", "code", "status") ??
-    (typeof output?.exitCode === "number" ? output.exitCode : null) ??
-    (typeof input.exitCode === "number" ? input.exitCode : null);
-  if (explicit !== null) return Math.trunc(explicit);
-  if (output?.error || input.error) return 1;
-  return 0;
+  const code = output?.exitCode ?? metadata?.exitCode;
+  return typeof code === "number" && Number.isFinite(code) ? Math.trunc(code) : null;
 }
 
 export class SessionTaskTracker {
@@ -153,6 +148,10 @@ export class SessionTaskTracker {
   private readonly now: () => number;
   private readonly uuid: () => string;
   private readonly onRecord: (record: TaskRecord) => void;
+  private readonly autoRecord: boolean;
+  private readonly redact: boolean;
+  private readonly recordingSessions = new Set<string>();
+  private readonly handledCommandMessages = new Set<string>();
 
   constructor(deps: TrackerDeps) {
     this.cwd = deps.options?.workingDir || deps.cwd || process.cwd();
@@ -162,6 +161,11 @@ export class SessionTaskTracker {
       deps.options?.runKind ??
       (envRunKind === "benchmark_replay" ? "benchmark_replay" : "live");
     this.debug = Boolean(deps.options?.debug || process.env.BENCHER_DEBUG === "1");
+    this.redact = deps.options?.redact ?? true;
+    const envAuto = process.env.BENCHER_AUTO_RECORD;
+    this.autoRecord =
+      deps.options?.autoRecord ??
+      (envAuto === "1" || envAuto === "true" ? true : this.runKind === "benchmark_replay");
     this.gitProbe = deps.gitProbe ?? defaultGitProbe;
     this.now = deps.now ?? (() => Date.now());
     this.uuid = deps.uuid ?? (() => crypto.randomUUID());
@@ -173,11 +177,65 @@ export class SessionTaskTracker {
     return this.dataDir;
   }
 
+  isRecording(sessionId: string): boolean {
+    return this.autoRecord || this.recordingSessions.has(sessionId);
+  }
+
+  startRecording(sessionId: string): void {
+    this.recordingSessions.add(sessionId);
+  }
+
+  /** Stop recording new tasks. A task already in progress still finishes and is written. */
+  stopRecording(sessionId: string): void {
+    this.recordingSessions.delete(sessionId);
+  }
+
+  handleRecCommand(sessionId: string, text: string): RecCommandResult {
+    const cmd = parseRecCommand(text);
+    if (cmd.action === "start") {
+      this.startRecording(sessionId);
+      return {
+        recording: true,
+        taskText: cmd.taskText,
+        message: cmd.taskText
+          ? "bencher: recording on. Recording this task."
+          : "bencher: recording on. Your next prompts in this session will be recorded. Use /b-rec stop to stop.",
+      };
+    }
+    if (cmd.action === "stop") {
+      const inProgress = this.activeTasks.has(sessionId);
+      this.stopRecording(sessionId);
+      return {
+        recording: this.isRecording(sessionId),
+        taskText: null,
+        message: inProgress
+          ? "bencher: recording off. The task in progress will still be saved."
+          : "bencher: recording off.",
+      };
+    }
+    const on = this.isRecording(sessionId);
+    return {
+      recording: on,
+      taskText: null,
+      message: on
+        ? `bencher: recording is on${this.autoRecord ? " (automatic)" : ""}.`
+        : "bencher: recording is off. Run /b-rec to start.",
+    };
+  }
+
   startTask(
     sessionId: string,
     prompt: string,
     opts?: { messageId?: string | null; model?: Partial<ModelInfo>; cwd?: string },
   ): void {
+    if (isRecCommandText(prompt)) {
+      // Fallback: the host passed "/b-rec ..." through as a prompt. Handle it, never record it.
+      if (opts?.messageId && this.handledCommandMessages.has(opts.messageId)) return;
+      if (opts?.messageId) this.handledCommandMessages.add(opts.messageId);
+      const result = this.handleRecCommand(sessionId, prompt);
+      if (!result.taskText) return;
+      prompt = result.taskText;
+    }
     const existing = this.activeTasks.get(sessionId);
     if (existing) {
       if (opts?.messageId && existing.promptMessageId === opts.messageId) {
@@ -189,6 +247,8 @@ export class SessionTaskTracker {
       // Previous turn did not emit an explicit idle before a new prompt arrived; finalize it cleanly.
       this.finalizeTask(sessionId, "idle", null);
     }
+
+    if (!this.isRecording(sessionId)) return;
 
     const startedAtMs = this.now();
     const taskCwd = opts?.cwd || this.cwd;
@@ -217,154 +277,87 @@ export class SessionTaskTracker {
       lastEditIso: null,
       pendingTools: new Map(),
       checks: [],
+      stepCount: 0,
+      costUsd: null,
     });
   }
 
-  handleChatMessage(input: Record<string, unknown>, output?: Record<string, unknown>): void {
+  /** `ctx.session.hook("prompt")`: a user prompt was admitted to the session. */
+  handlePrompt(input: PromptHookInput): void {
     try {
-      const sessionId = pickString(input, "sessionID", "sessionId") ?? "default";
-      const message = asRecord(output?.message) ?? asRecord(input.message);
-      const role = pickString(message, "role") ?? pickString(input, "role") ?? "user";
-      if (role !== "user") return;
-
-      const prompt =
-        extractPromptText(output ?? {}) ??
-        extractPromptText(input) ??
-        extractPromptText(message ?? {});
-      if (!prompt) return;
-
-      const modelObj = asRecord(input.model) ?? asRecord(message?.model);
-      this.startTask(sessionId, prompt, {
-        messageId: pickString(message, "id") ?? pickString(input, "messageID", "messageId"),
-        model: {
-          provider_id: pickString(modelObj, "providerID", "provider_id"),
-          model_id: pickString(modelObj, "modelID", "model_id", "id"),
-          agent: pickString(input, "agent") ?? pickString(message, "agent", "mode"),
-        },
-      });
+      const text = input.prompt?.text;
+      if (typeof text !== "string" || text.trim().length === 0) return;
+      this.startTask(input.sessionID, text, { messageId: input.messageID ?? null });
     } catch (err) {
-      if (this.debug) console.error("[bencher] chat.message error:", err);
+      if (this.debug) console.error("[bencher] prompt hook error:", err);
     }
   }
 
+  /** Bus events from `ctx.event.subscribe`. */
   handleEvent(event: OpenCodeEvent): void {
     try {
-      const payload = asRecord(event.properties) ?? asRecord(event.payload) ?? {};
-      const info = asRecord(payload.info);
-
-      if (event.type === "message.updated" || event.type === "message.created") {
-        const msg = info ?? asRecord(payload.message) ?? payload;
-        const sessionId =
-          pickString(msg, "sessionID", "sessionId") ??
-          pickString(payload, "sessionID", "sessionId");
-        if (!sessionId) return;
-
-        const role = pickString(msg, "role");
-        const messageId = pickString(msg, "id") ?? pickString(payload, "messageID", "messageId");
-
-        if (role === "user") {
-          const prompt = extractPromptText(payload) ?? extractPromptText(msg);
-          if (prompt) {
-            const modelObj = asRecord(msg.model);
-            this.startTask(sessionId, prompt, {
-              messageId,
-              model: {
-                provider_id: pickString(modelObj, "providerID", "provider_id"),
-                model_id: pickString(modelObj, "modelID", "model_id", "id"),
-                agent: pickString(msg, "agent", "mode"),
-              },
-            });
-          }
+      switch (event.type) {
+        case "session.step.started": {
+          const task = this.activeTasks.get(event.data.sessionID);
+          if (!task) return;
+          const { assistantMessageID, agent, model } = event.data;
+          task.assistantMessageIds.add(assistantMessageID ?? `step-${task.assistantMessageIds.size}`);
+          if (model?.providerID) task.model.provider_id = model.providerID;
+          if (model?.id) task.model.model_id = model.id;
+          if (agent) task.model.agent = agent;
           return;
         }
-
-        if (role === "assistant") {
-          const task = this.activeTasks.get(sessionId);
+        case "session.step.ended": {
+          const task = this.activeTasks.get(event.data.sessionID);
+          const tokens = event.data.tokens;
           if (!task) return;
-
-          if (messageId) {
-            task.assistantMessageIds.add(messageId);
+          const cost = event.data.cost;
+          if (typeof cost === "number" && Number.isFinite(cost)) {
+            task.costUsd = (task.costUsd ?? 0) + cost;
           }
-
-          const modelObj = asRecord(msg.model);
-          const providerId =
-            pickString(msg, "providerID", "provider_id") ??
-            pickString(modelObj, "providerID", "provider_id");
-          const modelId =
-            pickString(msg, "modelID", "model_id") ??
-            pickString(modelObj, "modelID", "model_id", "id");
-          const agent = pickString(msg, "agent", "mode");
-
-          if (providerId) task.model.provider_id = providerId;
-          if (modelId) task.model.model_id = modelId;
-          if (agent) task.model.agent = agent;
-
-          const tokens = asRecord(msg.tokens);
-          if (tokens) {
-            const cache = asRecord(tokens.cache);
-            const key = messageId ?? `turn-${task.assistantMessageIds.size}`;
-            task.tokensByMessage.set(key, {
-              input: pickNumber(tokens, "input", "inputTokens") ?? 0,
-              output: pickNumber(tokens, "output", "outputTokens") ?? 0,
-              reasoning: pickNumber(tokens, "reasoning", "reasoningTokens") ?? 0,
-              cacheRead:
-                pickNumber(cache, "read") ?? pickNumber(tokens, "cache_read", "cacheRead") ?? 0,
-            });
-          }
+          if (!tokens) return;
+          // One assistant message can span several steps, so key by step, not by message.
+          task.stepCount += 1;
+          task.tokensByMessage.set(`step-${task.stepCount}`, {
+            input: tokens.input ?? 0,
+            output: tokens.output ?? 0,
+            reasoning: tokens.reasoning ?? 0,
+            cacheRead: tokens.cache?.read ?? 0,
+          });
+          return;
         }
-        return;
-      }
-
-      if (event.type === "session.idle") {
-        const sessionId = pickString(payload, "sessionID", "sessionId");
-        if (sessionId) this.finalizeTask(sessionId, "idle", null);
-        return;
-      }
-
-      if (event.type === "session.status") {
-        const sessionId = pickString(payload, "sessionID", "sessionId");
-        const statusObj = asRecord(payload.status);
-        const statusType = pickString(statusObj, "type") ?? pickString(payload, "status");
-        if (sessionId && statusType === "idle") {
-          this.finalizeTask(sessionId, "idle", null);
-        }
-        return;
-      }
-
-      if (event.type === "session.error") {
-        const sessionId = pickString(payload, "sessionID", "sessionId");
-        const errorObj = asRecord(payload.error);
-        const errorMessage =
-          pickString(errorObj, "message", "name") ??
-          pickString(payload, "error", "message") ??
-          "session.error";
-        if (sessionId) {
-          this.finalizeTask(sessionId, "error", errorMessage);
-        }
-        return;
-      }
-
-      if (event.type === "session.aborted") {
-        const sessionId = pickString(payload, "sessionID", "sessionId");
-        if (sessionId) {
-          this.finalizeTask(sessionId, "aborted", "session.aborted");
-        }
+        case "session.idle":
+        // `opencode run` can exit right after execution succeeds, before session.idle arrives.
+        case "session.execution.succeeded":
+          this.finalizeTask(event.data.sessionID, "idle", null);
+          return;
+        case "session.execution.failed":
+          this.finalizeTask(
+            event.data.sessionID,
+            "error",
+            event.data.error?.message || event.data.error?.type || "session.execution.failed",
+          );
+          return;
+        case "session.execution.interrupted":
+          this.finalizeTask(
+            event.data.sessionID,
+            "aborted",
+            `interrupted:${event.data.reason ?? "unknown"}`,
+          );
+          return;
       }
     } catch (err) {
       if (this.debug) console.error("[bencher] event error:", err);
     }
   }
 
+  /** `ctx.tool.hook("execute.before")`. */
   handleToolBefore(input: ToolBeforeInput): void {
     try {
-      const sessionId = input.sessionID ?? input.sessionId;
-      if (!sessionId) return;
-      const task = this.activeTasks.get(sessionId);
+      const task = this.activeTasks.get(input.sessionID);
       if (!task) return;
-
-      const callId = input.callID ?? input.callId ?? `${input.tool}:${task.toolCallsTotal}`;
-      const command = isShellTool(input.tool) ? extractShellCommand(input.args) : null;
-      task.pendingTools.set(callId, {
+      const command = isShellTool(input.tool) ? extractShellCommand(asRecord(input.input) ?? undefined) : null;
+      task.pendingTools.set(input.id, {
         tool: input.tool,
         startedAtMs: this.now(),
         command,
@@ -374,51 +367,44 @@ export class SessionTaskTracker {
     }
   }
 
-  handleToolAfter(input: ToolAfterInput, output?: ToolAfterOutput): void {
+  /** `ctx.tool.hook("execute.after")`. */
+  handleToolAfter(input: ToolAfterInput): void {
     try {
-      const sessionId = input.sessionID ?? input.sessionId;
-      if (!sessionId) return;
-      const task = this.activeTasks.get(sessionId);
+      const task = this.activeTasks.get(input.sessionID);
       if (!task) return;
 
       const finishedAtMs = this.now();
       const finishedAtIso = new Date(finishedAtMs).toISOString();
-      const callId = input.callID ?? input.callId ?? `${input.tool}:${task.toolCallsTotal}`;
-      const pending = task.pendingTools.get(callId);
-      if (pending) {
-        task.pendingTools.delete(callId);
-      }
+      const pending = task.pendingTools.get(input.id);
+      if (pending) task.pendingTools.delete(input.id);
 
       const callDurationMs = pending ? Math.max(0, finishedAtMs - pending.startedAtMs) : 0;
       task.toolCallsTotal += 1;
       task.toolDurationMs += callDurationMs;
 
-      const exitCode = isShellTool(input.tool) ? extractExitCode(input, output) : null;
-      const hadError =
-        Boolean(output?.error || input.error) || (exitCode !== null && exitCode !== 0);
-      if (hadError) {
-        task.toolErrorsCount += 1;
-      }
+      const shell = isShellTool(input.tool);
+      const exitCode = shell ? shellExitCode(input) : null;
+      const hadError = input.status === "error" || (exitCode !== null && exitCode !== 0);
+      if (hadError) task.toolErrorsCount += 1;
 
       if (isEditTool(input.tool) && !hadError) {
         task.lastEditMs = finishedAtMs;
         task.lastEditIso = finishedAtIso;
       }
 
-      if (isShellTool(input.tool)) {
-        const command = pending?.command ?? extractShellCommand(input.args);
-        if (command) {
-          const kind = classifyCommand(command);
-          if (kind) {
-            task.checks.push({
-              kind,
-              command,
-              exit_code: exitCode,
-              duration_ms: pending ? callDurationMs : null,
-              ran_at: finishedAtIso,
-              ranAtMs: finishedAtMs,
-            });
-          }
+      if (shell) {
+        const command =
+          pending?.command ?? extractShellCommand(asRecord(input.input) ?? undefined);
+        const kind = command ? classifyCommand(command) : null;
+        if (command && kind) {
+          task.checks.push({
+            kind,
+            command,
+            exit_code: input.status === "error" ? (exitCode ?? 1) : exitCode,
+            duration_ms: pending ? callDurationMs : null,
+            ran_at: finishedAtIso,
+            ranAtMs: finishedAtMs,
+          });
         }
       }
     } catch (err) {
@@ -440,9 +426,19 @@ export class SessionTaskTracker {
     const durationMs = Math.max(0, endedAtMs - task.startedAtMs);
 
     const gitEnd = this.gitProbe.probeEnd(task.cwd, task.repo.base_commit);
-    const checks: CheckRecord[] = task.checks.map((c) => ({
+    const redactions: Redaction[] = [];
+    const clean = (text: string, field: string): string => {
+      if (!this.redact) return text;
+      const result = redactText(text, field);
+      redactions.push(...result.redactions);
+      return result.text;
+    };
+    const prompt = clean(task.prompt, "prompt");
+    const cleanError = errorMessage === null ? null : clean(errorMessage, "error_message");
+
+    const checks: CheckRecord[] = task.checks.map((c, i) => ({
       kind: c.kind,
-      command: c.command,
+      command: clean(c.command, `checks[${i}].command`),
       exit_code: c.exit_code,
       duration_ms: c.duration_ms,
       ran_at: c.ran_at,
@@ -471,10 +467,21 @@ export class SessionTaskTracker {
         reasoning,
         cache_read: cacheRead,
         tokens_per_sec: tps,
+        cost_usd: task.costUsd,
+      };
+    } else if (task.costUsd !== null) {
+      tokenUsage = {
+        input: null,
+        output: null,
+        reasoning: null,
+        cache_read: null,
+        tokens_per_sec: null,
+        cost_usd: task.costUsd,
       };
     }
 
-    const promptSha256 = computePromptSha256(task.prompt);
+    // Hash what is stored, so case_id stays reproducible from the record itself.
+    const promptSha256 = computePromptSha256(prompt);
     const caseId = computeCaseId(
       task.repo.name,
       task.repo.remote_url,
@@ -483,13 +490,13 @@ export class SessionTaskTracker {
     );
 
     const record: TaskRecord = {
-      schema_version: "1.0",
+      schema_version: TASK_SCHEMA_VERSION,
       task_id: task.taskId,
       case_id: caseId,
       source: "opencode-v2",
       run_kind: this.runKind,
       session_id: task.sessionId,
-      prompt: task.prompt,
+      prompt,
       prompt_sha256: promptSha256,
       repo: task.repo,
       model: task.model,
@@ -503,11 +510,12 @@ export class SessionTaskTracker {
       tool_errors_count: task.toolErrorsCount,
       git_end: gitEnd,
       session_status: sessionStatus,
-      error_message: errorMessage,
+      error_message: cleanError,
       last_edit_at: task.lastEditIso,
       checks,
       initial_verdict: verdict,
       verdict_reasons: reasons,
+      redactions,
     };
 
     this.onRecord(record);

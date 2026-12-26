@@ -1,4 +1,6 @@
-export type SchemaVersion = "1.0";
+/** Task records written by this plugin. Readers accept every earlier version too. */
+export type SchemaVersion = "1.0" | "1.1";
+export const TASK_SCHEMA_VERSION = "1.1";
 export type TaskSource = "opencode-v2" | "manual" | "replay";
 export type RunKind = "live" | "benchmark_replay";
 export type SessionStatus = "idle" | "error" | "aborted";
@@ -26,6 +28,15 @@ export interface TokenUsage {
   reasoning: number | null;
   cache_read: number | null;
   tokens_per_sec: number | null;
+  /** Provider-reported cost in USD, summed over the task's steps (schema 1.1+). */
+  cost_usd?: number | null;
+}
+
+/** A secret removed from a text field before the record was written (schema 1.1+). */
+export interface Redaction {
+  field: string;
+  kind: string;
+  count: number;
 }
 
 export interface GitEndSignals {
@@ -74,6 +85,8 @@ export interface TaskRecord {
   checks: CheckRecord[];
   initial_verdict: Verdict;
   verdict_reasons: string[];
+  /** Empty when nothing was removed. Non-empty means the prompt or a command is not verbatim. */
+  redactions?: Redaction[];
 }
 
 export interface BencherPluginOptions {
@@ -81,47 +94,157 @@ export interface BencherPluginOptions {
   runKind?: RunKind;
   workingDir?: string;
   debug?: boolean;
+  /** Remove secrets from prompts, commands and errors before writing (default true). */
+  redact?: boolean;
+  /** Record every prompt without /b-rec. Defaults to true only for benchmark_replay runs. */
+  autoRecord?: boolean;
 }
 
-export interface OpenCodeEvent {
-  type: string;
-  properties?: Record<string, unknown>;
-  payload?: Record<string, unknown>;
+// ---------------------------------------------------------------------------------------------
+// Minimal structural mirrors of the OpenCode v2 server-plugin API (`@opencode/plugin` 2.6.x).
+// Only the fields bencher reads are declared, so the plugin needs no runtime dependency on
+// `@opencode/plugin` and keeps working if the host adds fields.
+// ---------------------------------------------------------------------------------------------
+
+export interface Registration {
+  dispose: () => Promise<void>;
 }
 
+/** `ctx.session.hook("prompt", ...)` input (SessionPrompt). Runs once per admitted user prompt. */
+export interface PromptHookInput {
+  readonly sessionID: string;
+  readonly messageID?: string;
+  prompt: { text: string; [key: string]: unknown };
+}
+
+export interface ModelRef {
+  readonly id?: string;
+  readonly providerID?: string;
+  readonly variant?: string;
+}
+
+/** Bus events from `ctx.event.subscribe(...)`. All carry their payload under `data`. */
+export type OpenCodeEvent =
+  | {
+      type: "session.step.started";
+      data: { sessionID: string; assistantMessageID?: string; agent?: string; model?: ModelRef };
+    }
+  | {
+      type: "session.step.ended";
+      data: {
+        sessionID: string;
+        assistantMessageID?: string;
+        cost?: number;
+        tokens?: {
+          input?: number;
+          output?: number;
+          reasoning?: number;
+          cache?: { read?: number; write?: number };
+        };
+      };
+    }
+  | { type: "session.idle"; data: { sessionID: string } }
+  | { type: "session.execution.succeeded"; data: { sessionID: string } }
+  | {
+      type: "session.execution.failed";
+      data: { sessionID: string; error?: { type?: string; message?: string } };
+    }
+  | { type: "session.execution.interrupted"; data: { sessionID: string; reason?: string } };
+
+export type OpenCodeEventType = OpenCodeEvent["type"];
+
+/** `ctx.tool.hook("execute.before", ...)` input. */
 export interface ToolBeforeInput {
-  tool: string;
-  sessionID?: string;
-  sessionId?: string;
-  callID?: string;
-  callId?: string;
-  args?: Record<string, unknown>;
+  readonly tool: string;
+  readonly sessionID: string;
+  readonly id: string;
+  readonly messageID?: string;
+  readonly agent?: string;
+  readonly input: unknown;
 }
 
-export interface ToolAfterInput {
-  tool: string;
-  sessionID?: string;
-  sessionId?: string;
-  callID?: string;
-  callId?: string;
-  args?: Record<string, unknown>;
-  exitCode?: number;
-  error?: unknown;
+/** Tool result. The `shell` tool reports `output.exitCode` (null while running or on a signal). */
+export interface ToolResult {
+  readonly output?: unknown;
+  readonly content?: unknown;
+  readonly metadata?: Record<string, unknown>;
 }
 
-export interface ToolAfterOutput {
-  title?: string;
-  output?: string;
-  metadata?: Record<string, unknown>;
-  exitCode?: number;
-  error?: unknown;
+/** `ctx.tool.hook("execute.after", ...)` input. */
+export type ToolAfterInput = {
+  readonly tool: string;
+  readonly sessionID: string;
+  readonly id: string;
+  readonly messageID?: string;
+  readonly agent?: string;
+  readonly input: unknown;
+} & (
+  | { readonly status: "completed"; readonly result: ToolResult }
+  | { readonly status: "error"; readonly error: { message?: string } }
+);
+
+export interface CommandPromptInput {
+  text: string;
+  [key: string]: unknown;
 }
 
+export interface CommandInvocation {
+  readonly sessionID: string;
+  readonly prompt: CommandPromptInput;
+  readonly delivery: "steer" | "queue";
+}
+
+export interface CommandDefinition {
+  readonly name: string;
+  readonly description?: string;
+  readonly execute: (input: CommandInvocation) => Promise<void>;
+}
+
+export interface CommandEditor {
+  add(definition: CommandDefinition): void;
+}
+
+/** The subset of the OpenCode v2 plugin `Context` that bencher uses. */
 export interface OpenCodePluginContext {
-  directory?: string;
-  worktree?: string;
-  options?: BencherPluginOptions;
-  event?: {
-    subscribe?: (handler: (args: { event: OpenCodeEvent }) => Promise<void> | void) => void;
+  readonly location?: { readonly directory?: string };
+  readonly options?: BencherPluginOptions;
+  readonly event?: {
+    subscribe: (options?: {
+      types?: OpenCodeEventType[];
+      signal?: AbortSignal;
+    }) => AsyncIterable<OpenCodeEvent>;
+  };
+  readonly session?: {
+    hook?: (
+      name: "prompt",
+      callback: (input: PromptHookInput) => Promise<void> | void,
+    ) => Promise<Registration>;
+    synthetic?: (input: {
+      sessionID: string;
+      text: string;
+      description?: string;
+      resume?: boolean;
+    }) => Promise<unknown>;
+    prompt?: (input: {
+      sessionID: string;
+      text: string;
+      delivery?: "steer" | "queue";
+      [key: string]: unknown;
+    }) => Promise<unknown>;
+  };
+  readonly tool?: {
+    hook?: {
+      (
+        name: "execute.before",
+        callback: (input: ToolBeforeInput) => Promise<void> | void,
+      ): Promise<Registration>;
+      (
+        name: "execute.after",
+        callback: (input: ToolAfterInput) => Promise<void> | void,
+      ): Promise<Registration>;
+    };
+  };
+  readonly command?: {
+    transform?: (callback: (editor: CommandEditor) => void) => Promise<Registration>;
   };
 }
